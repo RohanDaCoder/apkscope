@@ -362,6 +362,20 @@ while rust_ASC matches substrings; use `--regex` for substrings.
 | List methods | 85 ms / 41 MB | 83 ms / 43 MB | 1.0x |
 | List strings `-f http` | 48 ms / 25 MB | 48 ms / 26 MB | 1.0x |
 | Decode manifest | 70 ms / 105 MB | 30 ms / 25 MB | 2.3x |
+## Running the benchmarks
+
+`cargo bench --no-default-features -- --compare main --compare HEAD --apk <apk>` builds apkscope
+at each ref (the working tree included, uncommitted changes and all), runs the case set — `info`,
+`classes`, `strings`, `decompile`/`smali` on one class, `build`, the whole APK — as cold
+processes, and prints the comparison table, the same shape as this page's, `time, peak RSS` per
+cell, the median of `--runs` runs. `--pr <N>` benches a pull request against its base, `--bin
+<path>` measures given binaries as-is, `--class` names the class the one-class rows use,
+`--hash` also fails (exit 3) when two builds' outputs differ, and `--format json` / `svg` print
+or draw the same numbers. The harness is the `benches/` target and needs only the Rust
+toolchain; the checks it does not cover — cross-tool per-query (`asc.ps1`), per-call MCP
+(`mcp.py`), decompiler quality (`regress.py`), the javac check (`compilecheck.py`) — stay in
+`bench/`.
+
 ## How it's measured
 
 - `bench/asc.ps1 <rust_ASC.exe> <apkscope.exe> 7` (`-Legacy` for the earlier 14 apps): the same

@@ -45,7 +45,6 @@ cargo bench --no-default-features -- --pr <N> --apk <apk>
 - `src/upgrade/`: self-update
 - `core/`: the `apkscope-core` library (DEX, smali, resources, signing, rebuild)
 - `tests/`: unit tests, wired in with `#[cfg(test)] #[path = "..."] mod tests;` (see `tests/README.md`)
-- `bench/`: benchmark and regression scripts
 - `benches/`: the `cargo bench` target: builds `--compare` refs into worktrees, fetches
   `--pr` merge refs, takes `--bin` binaries as given, races `--tool` columns, prints
   the PR table; `--hash` diffs output across columns (`BENCHMARKS.md` documents it).
@@ -53,6 +52,11 @@ cargo bench --no-default-features -- --pr <N> --apk <apk>
   (the case set — add a row there), `column` (refs/PRs/bins/tools → runnable binaries),
   `exec` (one timed subprocess), `measure` (cases × columns × runs), `digest` (`--hash`),
   `report/` (markdown, json, svg), `util`
+- `bench/`: the measurements the bench target does not make: `asc.ps1` (per-query
+  apkscope vs rust_ASC across the app set), `mcp.py` (per-call MCP latency),
+  `regress.py` + `baseline.json` (decompiler quality counters), `compilecheck.py`
+  (javac check of exported Java), `results.json` (the numbers behind the `docs/bench-*.svg`
+  charts)
 
 ## Rules
 
