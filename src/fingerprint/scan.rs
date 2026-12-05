@@ -257,6 +257,16 @@ pub(super) fn dex_root(desc: &str) -> &str {
         .trim_end_matches('/')
 }
 
+/// Is `class` (slash form) at or under `root` (slash form), on a package
+/// boundary? A bare `starts_with` would also put `com/google/ads` under
+/// `com/google/adsense` — the boundary keeps the two apart.
+pub(super) fn under_package(class: &str, root: &str) -> bool {
+    if root.is_empty() {
+        return false;
+    }
+    class == root || (class.starts_with(root) && class[root.len()..].starts_with('/'))
+}
+
 /// The Exodus network signature as plain host alternatives: `\.` unescaped,
 /// split on `|`, and true regex fragments (short, `*`, `(`) skipped — the same
 /// filter the matcher applies, in the one place both sides call.

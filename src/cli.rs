@@ -750,9 +750,10 @@ pub struct FingerprintArgs {
     #[arg(long = "strings")]
     pub strings: bool,
     /// include the Exodus Privacy tracker list (ODbL, https://exodus-privacy.eu.org)
-    #[arg(long = "exodus")]
+    #[arg(long = "exodus", conflicts_with = "all")]
     pub exodus: bool,
-    /// curated catalog + Exodus list, with curated entries winning overlaps
+    /// curated catalog + Exodus list; a curated entry hides its Exodus twin, the
+    /// rest of both lists reports (not combinable with --exodus)
     #[arg(long = "all")]
     pub all: bool,
     /// diff against another APK: added / removed / version-changed SDKs

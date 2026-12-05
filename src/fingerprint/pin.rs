@@ -6,12 +6,11 @@
 //!  - OkHttp 4.x: `okhttp3.OkHttp` holds `"okhttp"` + `"<version>"`, joined into the
 //!    `okhttp/4.12.0` user-agent banner found in the string pool.
 //!  - Firebase: `GlobalLibraryVersionRegistrar.registerVersion("<name>", "<version>")`
-//!    — the literal pair sits in the DEX string pool of firebase-common.
-//!  - Google Play services: `<meta-data android:name="com.google.android.gms.version"
-//!    android:value="@integer/google_play_services_version">`; the integer maps to a
-//!    baseline version through a lookup table (built from play-services-basement AARs).
+//!    — the literal pair sits in the DEX string pool of firebase-common; each
+//!    firebase-* id pins the library named for it, not the first pair found.
 //!  - Flutter: the Dart snapshot in `libapp.so` starts with magic `f5 f5 dc dc` then a
-//!    32-hex snapshot version hash (same reader quick::flutter uses).
+//!    32-character ASCII-hex snapshot version hash — [`flutter_snapshot`], the one
+//!    reader `quick::flutter` shares.
 //!  - React Native: `ReactNativeVersion.VERSION` is built from major/minor/patch
 //!    integer constants; the companion banner `com.facebook.react:react-native:<v>`
 //!    appears in the string pool of release builds.
@@ -20,6 +19,8 @@
 //! registered in `scan`'s pool automaton with hit recording, and [`banner`] gets
 //! the pool indices whose strings can still match — the same strings the old
 //! full-pool scans would have stopped on, without walking the pool per SDK.
+
+use std::fmt::Write as _;
 
 use super::{Pool, scan::Plan};
 
@@ -56,7 +57,7 @@ pub fn banner(id: &str, pool: &Pool, plan: &Plan) -> Option<(String, String)> {
             &["react-native/", "com.facebook.react:react-native:"],
         ),
         "firebase_core" | "firebase_analytics" | "firebase_messaging" | "firebase_auth"
-        | "crashlytics" => firebase_pairs(pool, plan),
+        | "crashlytics" => firebase_pairs(id, pool, plan),
         "kotlin" => kotlin_version(pool, plan),
         "applovin_max" => semver_banner(pool, plan, &["applovin-sdk/"]),
         "glide" => semver_banner(pool, plan, &["glide/"]),
@@ -90,62 +91,66 @@ fn semver_banner(pool: &Pool, plan: &Plan, prefixes: &[&str]) -> Option<(String,
     best
 }
 
-/// `x.y.z` (optionally `-qualifier`) at the start of `s`, digits only.
+/// `x.y.z` (optionally `-qualifier`) at the start of `s`, digits only: three
+/// non-empty numeric segments, so `1.2.` and `1..2` are rejected, `1.2.3-rc1`
+/// cuts to `1.2.3`, and `1.2.3` followed by anything else (`4.12.0abc`, a
+/// longer pool string) still yields `4.12.0`.
 fn plausible_semver(s: &str) -> Option<&str> {
-    let _ = s
-        .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
-        .unwrap_or(0);
-    let mut last_num = None;
+    let mut seg_digits = 0; // digits in the current (last) segment
     let mut dots = 0;
+    let mut end = 0; // one past the last digit consumed
     for (i, c) in s.char_indices() {
         if c.is_ascii_digit() {
-            last_num = Some(i);
-        } else if c == '.' && last_num.is_some() {
-            dots += 1;
-            if dots > 2 {
-                return None;
+            seg_digits += 1;
+            end = i + 1;
+        } else if c == '.' {
+            if seg_digits == 0 || dots == 2 {
+                return None; // empty segment, or a fourth number: not a version
             }
-        } else if c == '-' && dots == 2 && last_num.is_some() {
-            // qualifier: cut right after the version's last digit
-            return Some(&s[..last_num? + 1]);
+            dots += 1;
+            seg_digits = 0;
+        } else if c == '-' && dots == 2 && seg_digits > 0 {
+            return Some(&s[..end]); // qualifier: cut right after the last digit
         } else {
             break;
         }
     }
-    if dots == 2 && last_num.is_some() {
-        Some(&s[..last_num? + 1])
-    } else {
-        None
-    }
+    (dots == 2 && seg_digits > 0).then_some(&s[..end])
 }
 
-/// Firebase `registerVersion("firebase-common", "20.4.2")` leaves literal pairs in the
-/// pool. We look for `<name>`/`<version>` strings adjacent in index order (they are
-/// loaded consecutively) and report every firebase-* pair found. The scan pass
-/// hands us the pool indices containing `firebase-`; the pair check still applies
-/// `starts_with` because a hit only means *contains*.
-fn firebase_pairs(pool: &Pool, plan: &Plan) -> Option<(String, String)> {
-    let mut versions: Vec<String> = Vec::new();
+/// Firebase `registerVersion("firebase-common", "20.4.2")` leaves literal pairs in
+/// the pool: `<name>` / `<version>` adjacent in index order (they are loaded
+/// consecutively). Each firebase id pins the library named for it — `firebase_core`
+/// reads `firebase-common`, `firebase_analytics` reads `firebase-analytics` — not
+/// whichever pair the scan found first. The scan pass hands us the pool indices
+/// containing `firebase-`; the exact-name check still applies because a hit only
+/// means *contains*.
+fn firebase_pairs(id: &str, pool: &Pool, plan: &Plan) -> Option<(String, String)> {
+    let lib = match id {
+        "firebase_core" => "firebase-common",
+        "firebase_analytics" => "firebase-analytics",
+        "firebase_messaging" => "firebase-messaging",
+        "firebase_auth" => "firebase-auth",
+        "crashlytics" => "firebase-crashlytics",
+        _ => return None,
+    };
+    let mut versions: Vec<&str> = Vec::new();
     for &i in plan.banner_hits("firebase-") {
         let s = pool.str(i);
-        if s.starts_with("firebase-")
-            && s.contains('-')
+        if s == lib
             && let Some(next) = pool.get(i + 1)
             && plausible_semver(next).is_some()
         {
-            versions.push(format!("{s} {next}"));
+            versions.push(next);
         }
     }
-    if versions.is_empty() {
-        None
-    } else {
-        versions.sort();
-        versions.dedup();
-        let v = versions.join(", ");
-        // one representative version for the `version` field: the shortest pair set
-        let rep = versions.first().unwrap().clone();
-        Some((rep, v))
-    }
+    let mut ev = String::new();
+    versions.sort_unstable();
+    versions.dedup();
+    let first = *versions.first()?;
+    write!(ev, "{lib} {first}").expect("formatting a version pair");
+    // `version` is the bare version; the evidence line carries the name too
+    Some((first.to_string(), ev))
 }
 
 /// `KotlinVersion(1, 9, 24)` compiles to constants, but the companion banner
@@ -166,61 +171,17 @@ fn kotlin_version(pool: &Pool, plan: &Plan) -> Option<(String, String)> {
     None
 }
 
-/// play-services version integer (from the manifest meta-data resource) -> baseline
-/// Play services version. Integers are `Mmmpp000`: major*10000 + minor*100 + patch,
-/// e.g. 12451000 -> 12.4.51... actually the mapping is fixed per release; this table
-/// covers the common basements (play-services-basement AAR `google_play_services_version`).
-pub fn gms_version(int: u32) -> Option<&'static str> {
-    Some(match int {
-        12451000 => "12.4.51",
-        17030000 => "17.0.3",
-        18030000 => "18.0.3",
-        18090000 => "18.0.9",
-        18122000 => "18.1.22",
-        18128000 => "18.1.28",
-        18203000 => "18.2.03",
-        18251000 => "18.2.50",
-        18300000 => "18.3.0",
-        19000000 => "19.0.0",
-        20030000 => "20.0.3",
-        20170000 => "20.1.7",
-        20410000 => "20.4.1",
-        21000000 => "21.0.0",
-        21150000 => "21.1.5",
-        22010000 => "22.1.0",
-        22300000 => "22.3.0",
-        23040000 => "23.0.4",
-        23100000 => "23.1.0",
-        23210000 => "23.2.1",
-        23300000 => "23.3.0",
-        24000000 => "24.0.0",
-        _ => return None,
-    })
-}
-
-/// The GMS integer as resolved in the decoded values XML: play-services-basement
-/// ships `<integer name="google_play_services_version">12451000</integer>`.
-pub fn gms_version_from_texts(values_text: &str) -> Option<&'static str> {
-    let at = values_text.find("google_play_services_version")?;
-    // the integer starts after the tag's `>` and ends at `<`
-    let body = values_text[at..].split('>').nth(1)?;
-    let int: u32 = body.split('<').next()?.trim().parse().ok()?;
-    gms_version(int)
-}
-
-/// Dart snapshot hash from `libapp.so`: magic `f5 f5 dc dc`, then a 32-hex version
-/// hash. Same layout `quick::flutter` reads; kept here so the fingerprint report can
-/// show it as version evidence without a second module boundary.
-pub fn flutter_snapshot(libapp: &[u8]) -> Option<String> {
-    use std::fmt::Write as _;
+/// Dart snapshot hash from `libapp.so`: magic `f5 f5 dc dc`, then a 32-character
+/// ASCII-hex version hash. The bytes are already hex, so they are read as ASCII
+/// and kept as read — re-encoding them (`{b:02x}`) would print hex-of-hex. The
+/// one reader `quick::flutter` shares; returns the hash's byte offset (the
+/// printable features string follows it, which `quick` reads) with the hash.
+pub fn flutter_snapshot(libapp: &[u8]) -> Option<(usize, String)> {
     let m = libapp
         .windows(4)
         .position(|w| w == [0xf5, 0xf5, 0xdc, 0xdc])?;
     let end = (m + 64).min(libapp.len().saturating_sub(32));
     let h = (m + 4..end).find(|&i| libapp[i..i + 32].iter().all(u8::is_ascii_hexdigit))?;
-    let mut o = String::new();
-    for b in &libapp[h..h + 32] {
-        let _ = write!(o, "{b:02x}");
-    }
-    Some(o)
+    let hash = std::str::from_utf8(&libapp[h..h + 32]).ok()?;
+    Some((h, hash.to_string()))
 }

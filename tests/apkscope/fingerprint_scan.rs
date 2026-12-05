@@ -31,7 +31,6 @@ fn signals(classes: &[&str], pool: &[&str]) -> Signals {
         obf_ratio: 0.0,
         pool: Pool::from_strs(pool),
         dart_snapshot: None,
-        values_text: String::new(),
     }
 }
 

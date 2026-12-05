@@ -7,7 +7,9 @@
 //! synth_fake_apk.py); these tests cover the pure parts: catalog shape, category
 //! parsing, snapshot stability, and diff keying.
 
-use crate::fingerprint::{self, Category, Confidence, FINGERPRINTS, Pool, exodus};
+use crate::fingerprint::{self, Category, Confidence, FINGERPRINTS, Pool, Signals, exodus};
+
+use std::collections::BTreeSet;
 
 #[test]
 fn catalogs_are_nonempty_and_unique() {
@@ -187,6 +189,99 @@ fn diff_buckets_by_id() {
 }
 
 #[test]
+fn replaces_names_real_exodus_slugs() {
+    // every slug a curated entry claims to subsume must exist in the Exodus list:
+    // a typo there would silently stop dropping the twin — the failure mode the
+    // format audit of one patch-file corpus counted by the hundred
+    let slugs: BTreeSet<&str> = exodus::TRACKERS.iter().map(|t| t.slug).collect();
+    let mut named = 0;
+    for fp in FINGERPRINTS {
+        for slug in fp.replaces {
+            assert!(
+                slugs.contains(slug),
+                "{}: replaces unknown slug {slug}",
+                fp.id
+            );
+            named += 1;
+        }
+    }
+    assert!(
+        named > 20,
+        "the overlap map should name every twin ({named} so far)"
+    );
+}
+
+#[test]
+fn all_keeps_exodus_only_trackers_next_to_curated_hits() {
+    // `com/appsee` (an Exodus-only tracker: no curated twin) next to a curated
+    // `com/facebook/...` hit — the fixture the package-shape rules got wrong
+    // (two roots under one parent looked like one SDK, so --all silently hid
+    // appsee, pangle, brightcove, hockeyapp, the facebook analytics/share/places
+    // set...). --all must keep every detection its map does not explicitly drop,
+    // so it never reports fewer distinct SDKs than --exodus.
+    let s = Signals {
+        class_names: vec![
+            "com/appsee/AppSee".into(),
+            "com/appsee/Recorder".into(),
+            "com/appsee/Plugin".into(),
+            "com/facebook/ads/AdView".into(),
+            "com/facebook/ads/AudienceNetworkActivity".into(),
+        ],
+        permissions: Default::default(),
+        activities: Default::default(),
+        services: Default::default(),
+        meta_keys: Default::default(),
+        native_libs: Default::default(),
+        jni_targets: Default::default(),
+        entries: vec![],
+        maven: Default::default(),
+        obf_ratio: 0.0,
+        pool: Pool::from_strs(&[""]),
+        dart_snapshot: None,
+    };
+    let mut plan = crate::fingerprint::scan::Plan::build(fingerprint::Catalog::Both, None, false);
+    plan.run(&s);
+    // --exodus: every Exodus tracker that matches
+    let exodus_only: BTreeSet<&str> = exodus::TRACKERS
+        .iter()
+        .filter_map(|t| fingerprint::match_exodus(t, &s, &plan))
+        .map(|d| d.id)
+        .collect();
+    // --all: both catalogs, then the explicit replaces drop — the same steps
+    // `analyze` takes
+    let mut all = Vec::new();
+    for fp in FINGERPRINTS {
+        if let Some(d) = fingerprint::match_curated(fp, &s, &plan) {
+            all.push(d);
+        }
+    }
+    for t in exodus::TRACKERS {
+        if let Some(d) = fingerprint::match_exodus(t, &s, &plan) {
+            all.push(d);
+        }
+    }
+    fingerprint::drop_replaced(&mut all);
+    let both: BTreeSet<&str> = all.iter().map(|d| d.id).collect();
+    // appsee has no curated twin: it must survive --all's overlap drop
+    assert!(exodus_only.contains("appsee"), "--exodus should see appsee");
+    assert!(
+        both.contains("appsee"),
+        "--all must not hide the Exodus-only tracker"
+    );
+    // the curated Facebook entry reports once, its Exodus twin does not
+    assert!(both.contains("facebook_audience_network"));
+    assert!(
+        !both.contains("facebook_ads"),
+        "the curated twin subsumes it"
+    );
+    // and --all never reports fewer distinct SDKs than --exodus
+    assert!(
+        both.len() >= exodus_only.len(),
+        "--all {both:?} reported fewer SDKs than --exodus {exodus_only:?}"
+    );
+}
+
+#[test]
 fn banner_pins_okhttp_and_firebase() {
     use crate::fingerprint::pin;
     let pool = Pool::from_strs(&["some string", "okhttp/4.12.0", "another"]);
@@ -196,13 +291,28 @@ fn banner_pins_okhttp_and_firebase() {
     assert_eq!(v, "4.12.0");
     assert_eq!(ev, "okhttp/4.12.0");
 
+    // each firebase id pins the library named for it — not the first pair found —
+    // and `version` carries the bare version, the evidence line the name too
     let fb = Pool::from_strs(&["firebase-common", "20.4.2", "firebase-analytics", "21.5.0"]);
     let mut fb_plan =
         crate::fingerprint::scan::Plan::build(fingerprint::Catalog::Curated, None, true);
     fb_plan.scan_haystack(&fb);
-    let (v, ev) = pin::banner("firebase_core", &fb, &fb_plan).expect("firebase pairs should pin");
-    assert!(v.contains("firebase-analytics 21.5.0"), "got {v}");
-    assert!(ev.contains("firebase-common 20.4.2"), "got {ev}");
+    let (v, ev) = pin::banner("firebase_core", &fb, &fb_plan).expect("firebase_core should pin");
+    assert_eq!(v, "20.4.2");
+    assert_eq!(ev, "firebase-common 20.4.2");
+    let (v, ev) =
+        pin::banner("firebase_analytics", &fb, &fb_plan).expect("firebase_analytics should pin");
+    assert_eq!(v, "21.5.0");
+    assert_eq!(ev, "firebase-analytics 21.5.0");
+    // crashlytics has no firebase-crashlytics pair in this pool: no version, not
+    // the commons version
+    assert_eq!(pin::banner("crashlytics", &fb, &fb_plan), None);
+
+    // an incomplete version is not a version: `4.12.` never pins
+    let partial = Pool::from_strs(&["okhttp/4.12."]);
+    let mut p = crate::fingerprint::scan::Plan::build(fingerprint::Catalog::Curated, None, true);
+    p.scan_haystack(&partial);
+    assert_eq!(pin::banner("okhttp", &partial, &p), None);
 }
 
 #[test]
@@ -215,8 +325,18 @@ fn banner_pins_every_prefix() {
     let mut pool: Vec<String> = Vec::new();
     for p in pin::BANNER_PREFIXES {
         if *p == "firebase-" {
-            pool.push("firebase-common".to_string());
-            pool.push("1.2.3".to_string());
+            // every firebase library named for an id needs its pair in the pool:
+            // each id pins the library named for it, not the first pair found
+            for lib in [
+                "firebase-common",
+                "firebase-analytics",
+                "firebase-messaging",
+                "firebase-auth",
+                "firebase-crashlytics",
+            ] {
+                pool.push(lib.to_string());
+                pool.push("1.2.3".to_string());
+            }
         } else {
             pool.push(format!("{p}1.2.3"));
         }
@@ -251,14 +371,24 @@ fn banner_pins_every_prefix() {
 }
 
 #[test]
-fn gms_version_table_and_lookup() {
+fn flutter_snapshot_reader_reads_the_hash_once() {
+    // a libapp.so header fixture: the magic, the length/kind fields, then the
+    // 32-character ASCII-hex version hash followed by the features string. The
+    // hash bytes are already hex — the one reader must return them as read; the
+    // old `{b:02x}` re-encoding printed 64 characters of hex-of-hex
     use crate::fingerprint::pin;
-    assert_eq!(pin::gms_version(12451000), Some("12.4.51"));
-    assert_eq!(pin::gms_version(999), None);
-    let values =
-        "<resources><integer name=\"google_play_services_version\">12451000</integer></resources>";
-    assert_eq!(pin::gms_version_from_texts(values), Some("12.4.51"));
-    assert_eq!(pin::gms_version_from_texts("nothing here"), None);
+    let mut libapp = Vec::new();
+    libapp.extend_from_slice(&[0u8; 12]); // ELF prologue
+    libapp.extend_from_slice(&[0xf5, 0xf5, 0xdc, 0xdc]); // the Dart snapshot magic
+    libapp.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2]); // length / kind fields
+    libapp.extend_from_slice(b"243afbcf83e1a5b2b7f9e8a0a1b2c3d4"); // the hash
+    libapp.extend_from_slice(b"x64 release"); // the features string follows
+    let (at, hash) = pin::flutter_snapshot(&libapp).expect("the fixture hash should be found");
+    assert_eq!(at, 24);
+    assert_eq!(hash, "243afbcf83e1a5b2b7f9e8a0a1b2c3d4");
+    assert_eq!(hash.len(), 32, "hex-of-hex would be 64 characters");
+    // no snapshot magic: no hash
+    assert!(pin::flutter_snapshot(b"not a dart snapshot").is_none());
 }
 
 #[test]

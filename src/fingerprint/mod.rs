@@ -25,6 +25,11 @@
 //!  - [`exodus::TRACKERS`]: the generated Exodus Privacy list (ODbL 1.0), matched with
 //!    their exact semantics (unanchored dot-form signatures over slash-form names).
 //!
+//! `--all` drops an Exodus entry only when a *detected* curated entry names its slug
+//! in `replaces` — the overlap map is explicit, per entry, because package-root shape
+//! is no guide: `com/appsee` next to `com/facebook/...` is two trackers, not one
+//! family, so `--all` never reports fewer distinct SDKs than `--exodus`.
+//!
 //! `--snapshot` emits a stable content hash of the detected set for diffing two builds;
 //! `--diff other.apk` reports added / removed / version-changed SDKs.
 
@@ -39,6 +44,9 @@ use crate::session;
 mod exodus;
 mod pin;
 mod scan;
+
+// the one Dart-snapshot-hash reader, shared with `quick::flutter`
+pub(crate) use pin::flutter_snapshot;
 
 // ─────────────────────────── catalog ───────────────────────────
 
@@ -134,6 +142,11 @@ pub struct Fingerprint {
     /// Maven coordinates (`group:artifact`) looked up under
     /// `META-INF/maven/<group>/<artifact>/pom.properties` for version pinning.
     pub maven: &'static [&'static str],
+    /// Exodus slugs this entry subsumes under `--all`: when this curated entry is
+    /// itself detected, the Exodus detection of the same SDK goes — the curated
+    /// entry carries the richer evidence. Explicit per entry, never inferred from
+    /// package-root shape (`com/appsee` and `com/facebook/...` are unrelated).
+    pub replaces: &'static [&'static str],
 }
 
 impl Fingerprint {
@@ -150,6 +163,7 @@ impl Fingerprint {
             assets: &[],
             urls: &[],
             maven: &[],
+            replaces: &[],
         }
     }
 }
@@ -171,6 +185,7 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
             "pagead2.googlesyndication.com",
         ],
         maven: &["com.google.android.gms:play-services-ads"],
+        replaces: &["google_admob"],
         ..Fingerprint::empty()
     },
     Fingerprint {
@@ -180,6 +195,7 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         manifest_activities: &["com.facebook.ads.AudienceNetworkActivity"],
         urls: &["an.facebook.com"],
         maven: &["com.facebook.android:audience-network-sdk"],
+        replaces: &["facebook_ads"],
         ..Fingerprint::empty()
     },
     Fingerprint {
@@ -192,6 +208,7 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         ],
         manifest_services: &["com.applovin.impl.sdk.AppLovinService"],
         maven: &["com.applovin:applovin-sdk"],
+        replaces: &["applovin_max_and_sparklabs"],
         ..Fingerprint::empty()
     },
     Fingerprint {
@@ -199,6 +216,7 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         category: Category::Ads,
         dex: &["Lcom/ironsource/"],
         maven: &["com.ironsource.sdk:mediationsdk"],
+        replaces: &["ironsource"],
         ..Fingerprint::empty()
     },
     Fingerprint {
@@ -206,12 +224,14 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         category: Category::Ads,
         dex: &["Lcom/unity3d/ads/"],
         maven: &["com.unity3d:unity-ads"],
+        replaces: &["unity3d_ads"],
         ..Fingerprint::empty()
     },
     Fingerprint {
         id: "mintegral",
         category: Category::Ads,
         dex: &["Lcom/mintegral/", "Lcom/mbridge/"],
+        replaces: &["mintegral"],
         ..Fingerprint::empty()
     },
     Fingerprint {
@@ -219,12 +239,14 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         category: Category::Ads,
         dex: &["Lcom/vungle/"],
         native_libs: &["libvungle.so"],
+        replaces: &["vungle"],
         ..Fingerprint::empty()
     },
     Fingerprint {
         id: "chartboost",
         category: Category::Ads,
         dex: &["Lcom/chartboost/"],
+        replaces: &["chartboost"],
         ..Fingerprint::empty()
     },
     Fingerprint {
@@ -232,18 +254,21 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         category: Category::Ads,
         dex: &["Lcom/adcolony/"],
         native_libs: &["libadcolony.so"],
+        replaces: &["adcolony"],
         ..Fingerprint::empty()
     },
     Fingerprint {
         id: "tapjoy",
         category: Category::Ads,
         dex: &["Lcom/tapjoy/"],
+        replaces: &["tapjoy"],
         ..Fingerprint::empty()
     },
     Fingerprint {
         id: "inmobi",
         category: Category::Ads,
         dex: &["Lcom/inmobi/"],
+        replaces: &["inmobi"],
         ..Fingerprint::empty()
     },
     // ── Analytics / attribution ───────────────────────────────────
@@ -253,6 +278,7 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         dex: &["Lcom/google/android/gms/analytics/"],
         urls: &["www.google-analytics.com", "ssl.google-analytics.com"],
         maven: &["com.google.android.gms:play-services-analytics"],
+        replaces: &["google_analytics"],
         ..Fingerprint::empty()
     },
     Fingerprint {
@@ -267,6 +293,7 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
             "firebase_analytics_collection_enabled",
         ],
         maven: &["com.google.firebase:firebase-analytics"],
+        replaces: &["google_firebase_analytics"],
         ..Fingerprint::empty()
     },
     Fingerprint {
@@ -275,6 +302,7 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         dex: &["Lcom/mixpanel/android/"],
         urls: &["api.mixpanel.com", "decide.mixpanel.com"],
         maven: &["com.mixpanel.android:mixpanel-android"],
+        replaces: &["mixpanel"],
         ..Fingerprint::empty()
     },
     Fingerprint {
@@ -283,6 +311,7 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         dex: &["Lcom/amplitude/"],
         urls: &["api.amplitude.com", "api2.amplitude.com"],
         maven: &["com.amplitude:android-sdk"],
+        replaces: &["amplitude"],
         ..Fingerprint::empty()
     },
     Fingerprint {
@@ -290,6 +319,7 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         category: Category::Analytics,
         dex: &["Lcom/flurry/"],
         urls: &["data.flurry.com"],
+        replaces: &["flurry"],
         ..Fingerprint::empty()
     },
     Fingerprint {
@@ -298,24 +328,28 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         dex: &["Lcom/segment/analytics/"],
         urls: &["api.segment.io"],
         maven: &["com.segment.analytics.android:analytics"],
+        replaces: &["segment"],
         ..Fingerprint::empty()
     },
     Fingerprint {
         id: "countly",
         category: Category::Analytics,
         dex: &["Lly/count/android/"],
+        replaces: &["countly"],
         ..Fingerprint::empty()
     },
     Fingerprint {
         id: "matomo",
         category: Category::Analytics,
         dex: &["Lorg/matomo/sdk/"],
+        replaces: &["matomo_piwik"],
         ..Fingerprint::empty()
     },
     Fingerprint {
         id: "umeng_analytics",
         category: Category::Analytics,
         dex: &["Lcom/umeng/"],
+        replaces: &["umeng_analytics"],
         ..Fingerprint::empty()
     },
     Fingerprint {
@@ -325,6 +359,7 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         manifest_meta: &["com.adjust.sdk.AppToken"],
         urls: &["app.adjust.net"],
         maven: &["com.adjust.sdk:adjust-android"],
+        replaces: &["adjust"],
         ..Fingerprint::empty()
     },
     Fingerprint {
@@ -334,6 +369,7 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         manifest_meta: &["AF_APP_ID", "AF_DEV_KEY"],
         urls: &["appsflyer.com", "api.appsflyer.com"],
         maven: &["com.appsflyer:af-android-sdk"],
+        replaces: &["appsflyer"],
         ..Fingerprint::empty()
     },
     Fingerprint {
@@ -342,12 +378,14 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         dex: &["Lio/branch/referral/"],
         urls: &["api.branch.io"],
         maven: &["io.branch.sdk.android:library"],
+        replaces: &["branch"],
         ..Fingerprint::empty()
     },
     Fingerprint {
         id: "kochava",
         category: Category::Analytics,
         dex: &["Lcom/kochava/base/"],
+        replaces: &["kochava"],
         ..Fingerprint::empty()
     },
     // ── Crash reporting ───────────────────────────────────────────
@@ -357,6 +395,7 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         dex: &["Lcom/bugsnag/android/"],
         urls: &["notify.bugsnag.com", "sessions.bugsnag.com"],
         maven: &["com.bugsnag:bugsnag-android"],
+        replaces: &["bugsnag"],
         ..Fingerprint::empty()
     },
     Fingerprint {
@@ -365,6 +404,7 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         dex: &["Lio/sentry/android/"],
         urls: &["sentry.io"],
         maven: &["io.sentry:sentry-android"],
+        replaces: &["sentry"],
         ..Fingerprint::empty()
     },
     Fingerprint {
@@ -374,6 +414,7 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         manifest_meta: &["io.fabric.ApiKey"],
         urls: &["e.crashlytics.com", "settings.crashlytics.com"],
         maven: &["com.google.firebase:firebase-crashlytics"],
+        replaces: &["google_crashlytics"],
         ..Fingerprint::empty()
     },
     // ── Frameworks ────────────────────────────────────────────────
@@ -534,12 +575,14 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         manifest_meta: &["com.onesignal.AppId"],
         urls: &["api.onesignal.com"],
         maven: &["com.onesignal:OneSignal"],
+        replaces: &["onesignal"],
         ..Fingerprint::empty()
     },
     Fingerprint {
         id: "urban_airship",
         category: Category::Push,
         dex: &["Lcom/urbanairship/"],
+        replaces: &["urbanairship"],
         ..Fingerprint::empty()
     },
     Fingerprint {
@@ -547,6 +590,7 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         category: Category::Push,
         dex: &["Lcom/pusher/"],
         urls: &["api.pusher.com"],
+        replaces: &["pusher"],
         ..Fingerprint::empty()
     },
     // ── Auth ──────────────────────────────────────────────────────
@@ -570,6 +614,7 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
         dex: &["Lcom/facebook/login/"],
         manifest_activities: &["com.facebook.FacebookActivity"],
         maven: &["com.facebook.android:facebook-login"],
+        replaces: &["facebook_login"],
         ..Fingerprint::empty()
     },
     Fingerprint {
@@ -949,9 +994,6 @@ pub struct Signals {
     /// Dart snapshot version hash from `libapp.so` (Flutter version pin; magic
     /// `f5 f5 dc dc` + 32 hex chars), when the app is a Flutter AOT build
     pub dart_snapshot: Option<String>,
-    /// joined decoded `res/values*.xml` text, for resource-referenced integers
-    /// (`@integer/google_play_services_version`)
-    pub values_text: String,
 }
 
 impl Signals {
@@ -1025,14 +1067,14 @@ impl Signals {
         }
         let jni_targets = jni_targets(st);
 
-        // Flutter AOT: the Dart snapshot version hash in libapp.so (same reader as
-        // quick::flutter; a build pin that survives everything)
+        // Flutter AOT: the Dart snapshot version hash in libapp.so (the one reader
+        // `quick::flutter` shares; a build pin that survives everything)
         let dart_snapshot = st
             .native_libs()
             .iter()
             .find(|(n, _)| n.ends_with("/libapp.so"))
             .and_then(|(n, _)| st.read_entry(n))
-            .and_then(|b| pin::flutter_snapshot(&b));
+            .and_then(|b| pin::flutter_snapshot(&b).map(|(_, h)| h));
 
         // Maven pom.properties: exact versions when the build left them in
         let mut maven = BTreeMap::new();
@@ -1082,14 +1124,6 @@ impl Signals {
             buf: String::from_utf8(pool_buf).expect("pool strings are printable ASCII"),
             starts: pool_starts,
         };
-        // decoded values XML joined: resource integers (GMS version) live here
-        let values_text = st
-            .texts()
-            .iter()
-            .filter(|(p, _)| p.starts_with("res/values") && !p.contains('-'))
-            .map(|(_, t)| t.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
 
         Signals {
             class_names,
@@ -1108,7 +1142,6 @@ impl Signals {
             },
             pool,
             dart_snapshot,
-            values_text,
         }
     }
 
@@ -1223,13 +1256,6 @@ const STRONG_KINDS: &[&str] = &[
     "banner",
 ];
 
-/// Generic permissions that never confirm anything on their own.
-const GENERIC_PERMS: &[&str] = &[
-    "android.permission.INTERNET",
-    "android.permission.ACCESS_NETWORK_STATE",
-    "android.permission.WAKE_LOCK",
-];
-
 /// Match one curated catalog entry against the collected signals and the scan
 /// pass's per-needle counts.
 fn match_curated(fp: &Fingerprint, s: &Signals, plan: &scan::Plan) -> Option<Detection> {
@@ -1329,19 +1355,29 @@ fn match_curated(fp: &Fingerprint, s: &Signals, plan: &scan::Plan) -> Option<Det
 
     // 6. ELF exports whose JNI target class falls under a `dex` package: the
     // targets are decoded once per APK (`Signals::jni_targets`), so this is a
-    // walk of the precomputed map, not a decode of every symbol per fingerprint
+    // walk of the precomputed map, not a decode of every symbol per fingerprint.
+    // The class must sit under the root on a package boundary (a bare
+    // `starts_with` would put `com/google/ads` under `com/google/android/gms/ads`
+    // for every matching SDK); and the whole symbol set is ONE Evidence — a dozen
+    // JNI entrypoints of one package are one signal, not a dozen, and must not
+    // alone promote the detection to confirmed through `ev.len() >= 2`. The first
+    // symbol stands in for the set and `count` gives its size.
+    let mut jni_syms: Vec<&String> = Vec::new();
     for (sym, cls_slash) in &s.jni_targets {
         if fp
             .dex
             .iter()
-            .any(|p| cls_slash.starts_with(scan::dex_root(p)))
+            .any(|p| scan::under_package(cls_slash, scan::dex_root(p)))
         {
-            ev.push(Evidence {
-                kind: "elf_symbol",
-                value: sym.clone(),
-                count: 1,
-            });
+            jni_syms.push(sym);
         }
+    }
+    if let Some(first) = jni_syms.first() {
+        ev.push(Evidence {
+            kind: "elf_symbol",
+            value: (*first).clone(),
+            count: jni_syms.len(),
+        });
     }
 
     // 7. Maven pom.properties version pinning
@@ -1369,25 +1405,11 @@ fn match_curated(fp: &Fingerprint, s: &Signals, plan: &scan::Plan) -> Option<Det
         });
     }
 
-    // 9. Google Play services: the manifest references
-    // `@integer/google_play_services_version`; the resolved integer lives in the
-    // decoded values XML (`res/values/values.xml`) and maps to a baseline version
-    if fp.id == "google_play_services_core"
-        && let Some(v) = pin::gms_version_from_texts(&s.values_text)
-    {
-        version = Some(v.to_string());
-        ev.push(Evidence {
-            kind: "banner",
-            value: format!("google_play_services_version={v}"),
-            count: 1,
-        });
-    }
-
     if ev.is_empty() {
         return None;
     }
 
-    // 10. version pinning beyond Maven: banner strings in the DEX pool (okhttp/4.12.0,
+    // 9. version pinning beyond Maven: banner strings in the DEX pool (okhttp/4.12.0,
     // firebase registerVersion pairs). `pin` owns the details.
     if version.is_none()
         && !s.pool.is_empty()
@@ -1403,18 +1425,14 @@ fn match_curated(fp: &Fingerprint, s: &Signals, plan: &scan::Plan) -> Option<Det
 
     let dex_ev = ev.iter().any(|e| e.kind == "dex_package");
     let strong_ev = ev.iter().any(|e| STRONG_KINDS.contains(&e.kind));
-    let generic_only = ev
-        .iter()
-        .all(|e| e.kind != "permission" || GENERIC_PERMS.contains(&e.value.as_str()))
-        && ev.iter().all(|e| e.kind == "permission" || e.kind == "url");
 
+    // Permissions and URL strings corroborate, they never identify on their own —
+    // and the generic ones (INTERNET, ACCESS_NETWORK_STATE, WAKE_LOCK) least of
+    // all — so everything below `Strong` reports Weak.
     let confidence = if (dex_ev && matched_classes >= 3) || (strong_ev && ev.len() >= 2) {
         Confidence::Confirmed
     } else if strong_ev || (dex_ev && matched_classes >= 1) {
         Confidence::Strong
-    } else if generic_only {
-        // a generic permission or a lone host string: corroborating only
-        Confidence::Weak
     } else {
         Confidence::Weak
     };
@@ -1547,60 +1565,17 @@ pub fn analyze(
             }
         }
     }
-    // drop Exodus entries that a curated entry already covers (same package roots):
-    // the curated entry carries version pinning and richer evidence. The two paths
-    // store `dex_package` in different forms — curated as a Smali descriptor
-    // (`Lcom/google/android/gms/ads/`), Exodus as a slash path (`com/google/android/gms/admob`)
-    // — so the raw values never substring-match. Normalize both to a bare slash path
-    // (strip a leading `L`, strip trailing `/`) and test on shared package roots:
-    // identical, or one is an ancestor of the other up to a path boundary, or both
-    // sit under the same parent package (curated `…/gms/ads` and exodus `…/gms/admob`
-    // are the same SDK, siblings under `…/gms/`).
+    // Under `--all`, an Exodus detection goes only when a curated entry that
+    // names its slug was itself detected — the curated entry carries version
+    // pinning and richer evidence. The overlap map is explicit, per entry
+    // (`Fingerprint::replaces`: the same SDK under a different name —
+    // `crashlytics` replaces `google_crashlytics`, `google_admob` its same-slug
+    // twin), never inferred from package-root shape: two entries under one
+    // parent package are usually different SDKs (`com/appsee` next to
+    // `com/facebook/...`), and the shape rules that assumed otherwise silently
+    // dropped every Exodus-only tracker sharing a parent with a curated root.
     if matches!(catalog, Catalog::Both) {
-        let normalize = |v: &str| -> String {
-            v.strip_prefix('L')
-                .unwrap_or(v)
-                .trim_end_matches('/')
-                .to_string()
-        };
-        let parent_of =
-            |p: &str| -> Option<String> { p.rsplit_once('/').map(|(head, _)| head.to_string()) };
-        let curated_roots: Vec<String> = out
-            .iter()
-            .filter(|d| d.origin == Origin::Curated)
-            .flat_map(|d| d.evidence.iter().filter(|e| e.kind == "dex_package"))
-            .map(|e| normalize(&e.value))
-            .collect();
-        out.retain(|d| {
-            if d.origin != Origin::Exodus {
-                return true;
-            }
-            let roots: Vec<String> = d
-                .evidence
-                .iter()
-                .filter(|e| e.kind == "dex_package")
-                .map(|e| normalize(&e.value))
-                .collect();
-            !curated_roots.iter().any(|c| {
-                roots.iter().any(|r| {
-                    if c == r {
-                        return true;
-                    }
-                    // one is an ancestor of the other, on a path boundary
-                    let (longer, shorter) = if c.len() > r.len() {
-                        (c.as_str(), r.as_str())
-                    } else {
-                        (r.as_str(), c.as_str())
-                    };
-                    if longer.starts_with(shorter) && longer[shorter.len()..].starts_with('/') {
-                        return true;
-                    }
-                    // siblings sharing a parent package (curated `…/gms/ads`,
-                    // exodus `…/gms/admob` → both under `…/gms`)
-                    parent_of(c).is_some_and(|pc| parent_of(r) == Some(pc))
-                })
-            })
-        });
+        drop_replaced(&mut out);
     }
     out.sort_by(|a, b| {
         a.confidence
@@ -1613,6 +1588,18 @@ pub fn analyze(
         file: st.file(),
         detections: out,
     }
+}
+
+/// Drop every Exodus detection whose slug a detected curated entry names in
+/// `replaces` — the explicit half of the `--all` merge.
+fn drop_replaced(out: &mut Vec<Detection>) {
+    let replaced: BTreeSet<&str> = out
+        .iter()
+        .filter(|d| d.origin == Origin::Curated)
+        .filter_map(|d| FINGERPRINTS.iter().find(|fp| fp.id == d.id))
+        .flat_map(|fp| fp.replaces.iter().copied())
+        .collect();
+    out.retain(|d| d.origin != Origin::Exodus || !replaced.contains(d.id));
 }
 
 /// Full report lines for the viewer's Tools menu (same text as the CLI report).
@@ -1714,9 +1701,10 @@ pub fn text_report(an: &Analysis, strings: bool) -> Vec<String> {
 }
 
 /// Evidence of one detection, printed in `EVIDENCE_ORDER` order (code first, then
-/// manifest, then packaging, then corroborating strings). `elf_symbol` lines are
-/// capped at 3 with a `(xN more, M unique)` tail — big media/camera SDKs export
-/// dozens of JNI entrypoints and one hit is as good as ten for identification.
+/// manifest, then packaging, then corroborating strings). `elf_symbol` evidence
+/// arrives pre-collapsed — one line per SDK, the first symbol standing in for the
+/// set with its `count` — and the 3-line cap below is a guard for any Detection
+/// that still carries one entry per symbol.
 fn ordered_evidence(d: &Detection) -> Vec<Evidence> {
     let mut merged: Vec<Evidence> = Vec::new();
     for e in &d.evidence {
@@ -1943,10 +1931,13 @@ pub fn diff_report(this: &str, other: &str, a: &[Detection], b: &[Detection]) ->
 /// `apkscope fingerprint <apk>` — reads the global `--json` / `-o` flags. `--list`
 /// needs no APK, so the entry point takes the whole arg struct and validates here.
 pub fn fingerprint(a: &crate::cli::FingerprintArgs) -> Result<(), String> {
-    let catalog = match (a.exodus, a.all) {
-        (true, _) => Catalog::Exodus,
-        (false, true) => Catalog::Both,
-        (false, false) => Catalog::Curated,
+    // --exodus and --all conflict in clap, so the three states are the only ones
+    let catalog = if a.exodus {
+        Catalog::Exodus
+    } else if a.all {
+        Catalog::Both
+    } else {
+        Catalog::Curated
     };
     let category = a.category.as_deref().and_then(Category::parse);
     if let Some(c) = &a.category
