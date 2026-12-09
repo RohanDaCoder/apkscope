@@ -1057,9 +1057,9 @@ impl Signals {
 
         // native libraries: the basenames for evidence, and every library's JNI
         // entrypoints decoded once (instead of per fingerprint). The libraries
-        // inflate on all cores — one zip handle per worker over a reopened input,
-        // a shared work queue — because inflating every ABI's copy is the bulk of
-        // the pass; the result is the same union of symbols the serial reads saw.
+        // are read one at a time through one reopened handle into one reused
+        // buffer — no extra RAM for speed — so the pass holds a single library
+        // at a time; every library in every ABI is still read.
         let mut native_libs = BTreeSet::new();
         for (lib, _size) in st.native_libs() {
             let base = lib.rsplit('/').next().unwrap_or(&lib).to_string();
@@ -1167,13 +1167,13 @@ impl Signals {
 /// class they bind (slash form) and keyed by symbol: the evidence rule walks
 /// this map per fingerprint instead of re-decoding every symbol each time.
 ///
-/// The reads run on all cores: each worker holds its own zip handle over a
-/// reopened input (the session's own handle stays untouched and unedited), and
-/// the workers pull library paths from one shared queue, so a 500 MB lib set
-/// inflates in parallel. Every library in every ABI is still read — the union
-/// of symbols is exactly what the serial per-library walk collected — and a
-/// map deduplicates the rest. When a second handle cannot be opened, the
-/// serial path through [`session::State::read_entry`] takes over.
+/// The libraries are read one at a time through one reopened zip handle (the
+/// session's own handle stays untouched and unedited), and one buffer is
+/// reused across them — cleared between libraries, never reallocated — so peak
+/// memory stays at the size of the largest library instead of growing with the
+/// core count (the project trades no extra RAM for speed). Every library in
+/// every ABI is still read, so the union of symbols is unchanged; when a second
+/// handle cannot be opened, the reads fall back to the session's own handle.
 fn jni_targets(st: &session::State) -> BTreeMap<String, String> {
     fn decode(bytes: &[u8], out: &mut BTreeMap<String, String>) {
         for sym in elf::jni_symbols(bytes) {
@@ -1182,60 +1182,32 @@ fn jni_targets(st: &session::State) -> BTreeMap<String, String> {
             }
         }
     }
-    let libs: Vec<String> = st.native_libs().into_iter().map(|(lib, _)| lib).collect();
-    let threads = crate::search::threads().min(libs.len()).max(1);
-    let inputs: Vec<crate::input::Input> = (0..threads).filter_map(|_| st.input().ok()).collect();
-    if inputs.is_empty() {
-        let mut out = BTreeMap::new();
-        for lib in &libs {
-            if let Some(bytes) = st.read_entry(lib) {
-                decode(&bytes, &mut out);
+    let libs = st.native_libs();
+    let mut out = BTreeMap::new();
+    if let Ok(input) = st.input()
+        && let Ok(mut zip) = zip::ZipArchive::new(input)
+    {
+        // one buffer across every library: cleared, not reallocated, so its
+        // capacity settles at the largest library and the pass holds one
+        // library at a time — reserved to the exact entry size, no growth slack
+        let mut buf = Vec::new();
+        for (lib, _) in &libs {
+            let Ok(mut e) = zip.by_name(lib) else {
+                continue;
+            };
+            buf.clear();
+            buf.reserve_exact(e.size() as usize);
+            if e.read_to_end(&mut buf).is_ok() {
+                decode(&buf, &mut out);
             }
         }
         return out;
     }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut out = BTreeMap::new();
-    std::thread::scope(|s| {
-        let next = &next;
-        let libs = &libs;
-        let mut handles = Vec::new();
-        for input in inputs {
-            let Ok(mut zip) = zip::ZipArchive::new(input) else {
-                continue;
-            };
-            handles.push(s.spawn(move || {
-                let mut local = BTreeMap::new();
-                loop {
-                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(lib) = libs.get(k) else {
-                        break;
-                    };
-                    if let Ok(mut e) = zip.by_name(lib) {
-                        let mut buf = Vec::with_capacity(e.size() as usize);
-                        if e.read_to_end(&mut buf).is_ok() {
-                            decode(&buf, &mut local);
-                        }
-                    }
-                }
-                local
-            }));
+    for (lib, _) in &libs {
+        if let Some(bytes) = st.read_entry(lib) {
+            decode(&bytes, &mut out);
         }
-        // every handle failed to open: finish the queue serially
-        if handles.is_empty() {
-            for lib in libs {
-                if let Some(bytes) = st.read_entry(lib) {
-                    decode(&bytes, &mut out);
-                }
-            }
-            return;
-        }
-        for h in handles {
-            if let Ok(local) = h.join() {
-                out.extend(local);
-            }
-        }
-    });
+    }
     out
 }
 
