@@ -215,7 +215,7 @@ Editing (no apktool, smali.jar, zipalign, apksigner needed):
                   [--key k.pk8 --cert c.crt | --ks x.jks --ks-pass pass:P | --no-sign]
                   assembles smali, zipaligns, signs (no edits = re-sign); a .jar is never signed
          apkscope patch <bundle.xml> <in.apk> <out.apk>  apply an XML patch bundle:
-                  named patches of <return>/<replace> method edits, <string>, <manifest>, <entry>;
+                  named patches of <return>/<replace> method edits and <string>;
                   --only name / --skip name pick the patches, --list shows them; build's signing flags
          apkscope verify <apk>             v1 / v2 / v3 signatures
          apkscope install <apk|xapk>       install on a device (drives adb)

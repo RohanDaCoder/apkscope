@@ -326,7 +326,7 @@ apkscope smali     app.apk com.example.Api > Api.smali          # one class as e
 apkscope build     app.apk out.apk --smali Api.smali            # assemble it back in, rebuild, sign
 apkscope smali     app.apk --out-dir app/                       # every class: app/smali/, app/smali_classes2/...
 apkscope build     app.apk out.apk --smali app/                 # only the classes you changed go back in
-apkscope patch     unlock.xml app.apk out.apk                   # an XML patch bundle: docs/patch-bundles.md
+apkscope patch     bundle.xml app.apk out.apk                   # an XML patch bundle: docs/patch-bundles.md
 apkscope verify    out.apk                                      # v1 (JAR), v2 and v3 signatures
 
 # edit the resources

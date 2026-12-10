@@ -1,8 +1,8 @@
-//! The method bodies of a class's smali text: where a `<return>`, `<replace>` or `<body>`
-//! edit lands ([`At`], [`methods`]) and the edits themselves ([`returns`], [`replaces`],
-//! [`bodies`]). Edits are line-based on the text `apkscope smali` prints — one instruction
-//! per line — and the class is re-assembled from that text, so no raw DEX bytes are
-//! touched: the assembler is the check on everything a body now claims.
+//! The method bodies of a class's smali text: where a `<return>` or `<replace>` edit lands
+//! ([`At`], [`methods`]) and the edits themselves ([`returns`], [`replaces`]). Edits are
+//! line-based on the text `apkscope smali` prints — one instruction per line — and the class
+//! is re-assembled from that text, so no raw DEX bytes are touched: the assembler is the
+//! check on everything the edited text now claims.
 
 use super::stub::stub;
 
@@ -82,8 +82,7 @@ fn bodyless(lines: &[&str], hits: &[(usize, usize)], at: &At) -> Result<(), Stri
 /// without one is a verify error: Android refuses the class at load, and the app dies where
 /// it is first used. The whole body — the `super()` call included — is what `<return>`
 /// replaces, so it is an error that says what to do instead; `<replace>` inside a
-/// constructor keeps the call and stays allowed, and so does `<body>` — [`init_calls`]
-/// checks the new body for the call.
+/// constructor keeps the call and stays allowed.
 fn constructors(lines: &[&str], hits: &[(usize, usize)], at: &At) -> Result<(), String> {
     for &(start, _) in hits {
         if is_init(lines[start]) {
@@ -144,104 +143,6 @@ pub fn returns(text: &mut String, at: &At, value: Option<&str>) -> Result<usize,
     }
     *text = out;
     Ok(n)
-}
-
-/// `<body>`: replace the body of every matching method with the given smali. The class is
-/// re-assembled from the edited text, so the assembler is the check: a body that does not
-/// parse, or a register it never declared, is an error before anything is written, and so is
-/// a constructor body without its `super()` call. Returns how many methods were rewritten.
-pub fn bodies(text: &mut String, at: &At, body: &str) -> Result<usize, String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let hits = methods(&lines, &at.method, at.sig.as_deref());
-    let want = at.want();
-    if hits.is_empty() {
-        return Err(format!("{}: {} has no method {want}", at.note, at.class));
-    }
-    bodyless(&lines, &hits, at)?;
-    // the lines as the XML wrote them, without its indentation and blank lines: they are
-    // not part of the smali
-    let new: Vec<&str> = body
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if new.is_empty() {
-        return Err(format!(
-            "{}: the body of {}#{want} is empty: <return> stubs a method to a constant, \
-             and a method with no code at all is <return> without a value",
-            at.note, at.class
-        ));
-    }
-    // a body says how many registers it uses, like the smali apkscope prints; without the
-    // line the registers are whatever the parameters left, which is not what a hand-written
-    // body means
-    match new[0].split_once(' ') {
-        Some((".locals", _)) | Some((".registers", _)) => {}
-        _ => {
-            return Err(format!(
-                "{}: the body of {}#{want} must start with `.locals N` (or `.registers N`), \
-                 which says how many registers it uses",
-                at.note, at.class
-            ));
-        }
-    }
-    init_calls(&new, &lines, &hits, at)?;
-    let mut out = String::with_capacity(text.len());
-    let mut at_line = 0;
-    let n = hits.len();
-    for &(start, end) in &hits {
-        for l in &lines[at_line..=start] {
-            out.push_str(l);
-            out.push('\n');
-        }
-        // the printer's bodies are four spaces in; the new code is indented to match, so
-        // the text a body lands in reads like the text around it
-        for l in &new {
-            out.push_str("    ");
-            out.push_str(l);
-            out.push('\n');
-        }
-        out.push_str(lines[end]);
-        out.push('\n');
-        at_line = end + 1;
-    }
-    for l in &lines[at_line..] {
-        out.push_str(l);
-        out.push('\n');
-    }
-    *text = out;
-    Ok(n)
-}
-
-/// A new constructor body must call `super()` or `this(...)`: an `<init>` that returns
-/// without one is a verify error and Android refuses the class. The call is an
-/// `invoke-direct` on `p0` to an `<init>`, so that is what the body is checked for — an
-/// `invoke-direct <init>` on another register only builds some other object, and does not
-/// count.
-fn init_calls(
-    new: &[&str],
-    lines: &[&str],
-    hits: &[(usize, usize)],
-    at: &At,
-) -> Result<(), String> {
-    for &(start, _) in hits {
-        if is_init(lines[start])
-            && !new.iter().any(|l| {
-                let l = l.trim_start();
-                l.starts_with("invoke-direct") && l.contains("{p0") && l.contains("-><init>(")
-            })
-        {
-            return Err(format!(
-                "{}: the new body of {}#{} never calls super() or this(...): a constructor \
-                 needs `invoke-direct {{p0}}, ...-><init>()` before it returns, or Android \
-                 refuses the class",
-                at.note,
-                at.class,
-                at.want()
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// `<replace>`: swap `from` for `to` in the bodies of the matching methods — every
@@ -373,7 +274,7 @@ fn count(l: &str, from: &str) -> usize {
     l.match_indices(from).count()
 }
 
-/// The return descriptor of a `.method` header line: `Z` of `.method public isPurchased()Z`.
+/// The return descriptor of a `.method` header line: `Z` of `.method public enabled()Z`.
 fn ret_desc(header: &str) -> Option<&str> {
     header
         .split_whitespace()

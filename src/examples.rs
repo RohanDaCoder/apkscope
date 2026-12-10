@@ -195,13 +195,13 @@ v1 is checked as Android 5-6 check it: every entry's digest, the manifest, the R
 pub const PATCH: &str = "\
 Examples:
   apkscope patch bundle.xml app.apk out.apk                     the whole bundle
-  apkscope patch bundle.xml app.apk out.apk --only \"Unlock\"
-  apkscope patch bundle.xml app.apk out.apk --skip \"Remove ads\" --ks my.jks --ks-pass pass:x
+  apkscope patch bundle.xml app.apk out.apk --only \"Debug mode\"
+  apkscope patch bundle.xml app.apk out.apk --skip \"Beta logs\" --ks my.jks --ks-pass pass:x
   apkscope patch bundle.xml --list                              the target and the patches
 A bundle is one XML file: it names the app it is for, and the patches it
-holds (docs/patch-bundles.md). <return> stubs a method to return a constant (isPurchased()Z to
-true), <replace> swaps smali text inside a method, <string>, <manifest> and <entry> edit the
-rest. Every patch that did not land is an error, not a silent skip.";
+holds (docs/patch-bundles.md). <return> stubs a method to return a constant (enabled()Z to
+true), <replace> swaps smali text inside a method, and <string> sets a string resource.
+Every patch that did not land is an error, not a silent skip.";
 
 pub const EXPORT: &str = "\
 Examples:

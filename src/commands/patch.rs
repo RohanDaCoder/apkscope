@@ -1,6 +1,6 @@
 //! `apkscope patch`: apply an XML patch bundle to an APK, then rebuild and sign.
 
-use apkscope_core::{apksign, arsc, axml, dex, rebuild, res, smali, table};
+use apkscope_core::{apksign, arsc, dex, rebuild, res, smali};
 use std::collections::BTreeMap;
 
 use crate::cli::PatchArgs;
@@ -27,49 +27,18 @@ pub fn patch(a: &PatchArgs) -> Result<(), String> {
     }
     let jar = input.to_lowercase().ends_with(".jar");
     let key = super::build::sign_key(jar, !a.sign.no_sign, &a.sign)?;
-    // file paths in the bundle are relative to the bundle itself; absolute paths stay as they are
-    let dir = std::path::Path::new(&a.bundle)
-        .parent()
-        .map_or_else(std::path::PathBuf::new, ToOwned::to_owned);
     let mut edits = rebuild::Edits::new();
     let mut strings = BTreeMap::new();
-    let mut manifest = None;
     let mut classes: Option<smali::Classes> = None;
     let mut smali_texts: BTreeMap<String, String> = BTreeMap::new();
     let chosen_len = chosen.len();
     for p in chosen {
         for op in &p.ops {
             match op {
-                Op::Return { .. } | Op::Replace { .. } | Op::Body { .. } => {
+                Op::Return { .. } | Op::Replace { .. } => {
                     let note = format!("{}: {}", p.name, where_(op));
                     let msg = code_op(op, &note, &mut classes, &mut smali_texts, &src)?;
                     crate::note!("{note}: {msg}");
-                }
-                Op::Any { ops, line } => {
-                    // one at a time until one lands: a miss has cost nothing, the class text
-                    // is only committed by an op that succeeds
-                    let note = format!("{}: <any> (line {line})", p.name);
-                    let mut missed = Vec::new();
-                    let mut landed = None;
-                    for (i, alt_op) in ops.iter().enumerate() {
-                        let alt = format!("{note}, alternative {} of {}", i + 1, ops.len());
-                        match code_op(alt_op, &alt, &mut classes, &mut smali_texts, &src) {
-                            Ok(msg) => {
-                                landed = Some((i + 1, msg));
-                                break;
-                            }
-                            Err(e) => missed.push(e),
-                        }
-                    }
-                    match landed {
-                        Some((i, msg)) => crate::note!("{note}: alternative {i} landed: {msg}"),
-                        None => {
-                            return Err(format!(
-                                "{note}: no alternative landed:\n  {}",
-                                missed.join("\n  ")
-                            ));
-                        }
-                    }
                 }
                 Op::Str {
                     name,
@@ -81,29 +50,6 @@ pub fn patch(a: &PatchArgs) -> Result<(), String> {
                         value.clone(),
                     );
                 }
-                Op::Manifest { file } => manifest = Some(dir.join(file)),
-                Op::Entry {
-                    name,
-                    src: from,
-                    delete,
-                } => match (from, delete) {
-                    (Some(f), false) => {
-                        let f = dir.join(f);
-                        let data =
-                            std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
-                        edits.insert(name.clone(), Some(data));
-                    }
-                    (None, true) => {
-                        edits.insert(name.clone(), None);
-                    }
-                    // the other two combinations are refused when the bundle is parsed
-                    _ => {
-                        return Err(format!(
-                            "{}: <entry {name}> needs src=... or delete=yes",
-                            p.name
-                        ));
-                    }
-                },
             }
         }
     }
@@ -129,21 +75,6 @@ pub fn patch(a: &PatchArgs) -> Result<(), String> {
             Some(arsc::set_strings(&table, &strings)?),
         );
     }
-    if let Some(m) = &manifest {
-        // text manifest -> binary XML, typed like the original
-        let text = std::fs::read_to_string(m).map_err(|e| format!("{}: {e}", m.display()))?;
-        let mut apk = export::open(&src)?;
-        let t = apk
-            .read("resources.arsc")
-            .and_then(|d| table::read(&d).ok());
-        let names = t
-            .as_ref()
-            .map(res::Names::new)
-            .ok_or("no resources.arsc to resolve @references")?;
-        let bin = axml::encode(&text, apk.read("AndroidManifest.xml").as_deref(), &names)
-            .map_err(|e| format!("{}: {e}", m.display()))?;
-        edits.insert("AndroidManifest.xml".into(), Some(bin));
-    }
     let size = export::write_apk(&src, &edits, std::path::Path::new(output), key.as_ref())?;
     crate::note!(
         "wrote {output} ({} bytes, {} edits, {} of {} patch(es)) in {:.1}s",
@@ -164,9 +95,7 @@ pub fn patch(a: &PatchArgs) -> Result<(), String> {
     Ok(())
 }
 
-/// One code op — `<return>`, `<replace>` or `<body>` — applied to the class's smali text.
-/// The text is only committed when the op lands, so what the caller gets back on an error
-/// is a class exactly as it was: an `<any>` alternative that misses leaves nothing behind.
+/// One code op — `<return>` or `<replace>` — applied to the class's smali text.
 fn code_op(
     op: &Op,
     note: &str,
@@ -180,11 +109,8 @@ fn code_op(
         }
         | Op::Replace {
             class, method, sig, ..
-        }
-        | Op::Body {
-            class, method, sig, ..
         } => (class, method, sig),
-        _ => return Err(format!("{note}: not a code op")),
+        Op::Str { .. } => return Err(format!("{note}: not a code op")),
     };
     let at = patch::At {
         class: class.clone(),
@@ -203,11 +129,7 @@ fn code_op(
             let n = patch::replaces(&mut trial, &at, from, to, *once)?;
             format!("{n} line(s) changed")
         }
-        Op::Body { body, .. } => {
-            let n = patch::bodies(&mut trial, &at, body)?;
-            format!("{n} body(ies) replaced")
-        }
-        _ => unreachable!("the match above took the only ops that reach here"),
+        Op::Str { .. } => unreachable!("the match above took the only ops that reach here"),
     };
     *text = trial;
     Ok(msg)
@@ -318,18 +240,7 @@ fn where_(op: &Op) -> String {
         } => {
             format!("<replace {class}#{method}> (line {line})")
         }
-        Op::Body {
-            class,
-            method,
-            line,
-            ..
-        } => {
-            format!("<body {class}#{method}> (line {line})")
-        }
-        Op::Any { line, .. } => format!("<any> (line {line})"),
         Op::Str { name, .. } => format!("<string {name}>"),
-        Op::Manifest { file } => format!("<manifest {file}>"),
-        Op::Entry { name, .. } => format!("<entry {name}>"),
     }
 }
 
