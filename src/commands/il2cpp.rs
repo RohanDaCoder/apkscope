@@ -216,11 +216,15 @@ fn dump(g: &crate::il2cpp::Game) -> Result<(), String> {
                     "enum_type": c.enum_type,
                     "parent": c.parent,
                     "size": c.size,
+                    "size_computed": c.size_computed,
+                    "offsets": c.offsets,
                     "fields": c.fields.iter().map(|f| json!({
                         "name": f.name,
                         "type": f.type_name,
                         "offset": f.offset,
                         "token": f.token,
+                        "static": f.static_,
+                        "const": f.const_,
                     })).collect::<Vec<_>>(),
                 })
             }).collect::<Vec<_>>(),
@@ -263,6 +267,13 @@ fn dump(g: &crate::il2cpp::Game) -> Result<(), String> {
     if g.arch == crate::il2cpp::Arch::Arm32 {
         out.push("// arm32: method addresses have the Thumb bit cleared (dump.cs-style)".into());
     }
+    let mut any_computed = false;
+    for c in &g.classes {
+        any_computed |= c.offsets == "computed" || c.size_computed;
+    }
+    if any_computed {
+        out.push("// some offsets/sizes are computed (field order, type sizes, alignment, inheritance) — the binary's tables were not found".into());
+    }
     for c in &g.classes {
         out.push(format!("// Image: {}", c.image));
         let kind = if c.enum_type.is_some() {
@@ -279,22 +290,48 @@ fn dump(g: &crate::il2cpp::Game) -> Result<(), String> {
             .unwrap_or_default();
         let size = c
             .size
-            .map(|s| format!(" // size {s:#x}"))
+            .map(|s| {
+                format!(
+                    " // size {s:#x}{}",
+                    if c.size_computed { " (computed)" } else { "" }
+                )
+            })
             .unwrap_or_default();
         out.push(format!(
-            "public {kind} {}{base}  // TypeDefIndex: {}{size}",
-            c.name, c.index
+            "public {kind} {}{base}  // TypeDefIndex: {}{size}{}",
+            c.name,
+            c.index,
+            if c.offsets == "computed" {
+                " (offsets computed)"
+            } else {
+                ""
+            }
         ));
         out.push("{".into());
         if !c.fields.is_empty() {
             out.push("    // Fields".into());
             for f in &c.fields {
-                let off = match f.offset {
-                    Some(o) if o < 0 => " // static".to_string(),
-                    Some(o) => format!(" // {o:#x}"),
-                    None => " // offset unknown".to_string(),
+                let off = if f.const_ {
+                    " // const".to_string()
+                } else if f.static_ {
+                    match f.offset {
+                        Some(o) if o >= 0 => format!(" // static {o:#x}"),
+                        _ => " // static".to_string(),
+                    }
+                } else {
+                    match f.offset {
+                        Some(o) => format!(" // {o:#x}"),
+                        None => " // offset unknown".to_string(),
+                    }
                 };
-                out.push(format!("    public {} {};{off}", f.type_name, f.name));
+                let mods = if f.const_ {
+                    "const "
+                } else if f.static_ {
+                    "static "
+                } else {
+                    ""
+                };
+                out.push(format!("    public {mods}{} {};{off}", f.type_name, f.name));
             }
         }
         out.push("}".into());

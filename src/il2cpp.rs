@@ -58,7 +58,12 @@ pub struct ClassDef {
     pub valuetype: bool,
     pub enum_type: Option<String>,
     pub parent: Option<String>,
+    /// instance size: the binary's sizes table when found, else computed (see `size_computed`)
     pub size: Option<i64>,
+    pub size_computed: bool,
+    /// "binary" (the metadata registration's field-offset tables), "computed" (field
+    /// order, type sizes, alignment, inheritance — an estimate, marked as such) or "" (none)
+    pub offsets: &'static str,
     pub fields: Vec<FieldDef>,
 }
 
@@ -68,6 +73,10 @@ pub struct FieldDef {
     /// instance offset; negative = static (il2cpp marks statics this way); None = unknown
     pub offset: Option<i64>,
     pub token: u32,
+    /// FIELD_ATTRIBUTE_STATIC (from the field's Il2CppType attrs, or a negative table offset)
+    pub static_: bool,
+    /// FIELD_ATTRIBUTE_LITERAL: a const, no storage
+    pub const_: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +128,17 @@ pub struct Game {
     /// pre-v27 binaries: metadataUsages[dest] slot address -> string-literal index (from
     /// the metadata usage pairs; those games reference literals through these slots)
     usages: HashMap<u64, usize>,
+    /// the binary's Il2CppType table — the registration's when found, else located by its
+    /// own scan (a run of pointers to {data, bits} structs validated by the typedefs'
+    /// byval indices); field type names, attrs and computed offsets all come from it
+    types: Option<Types>,
+}
+
+/// The binary's Il2CppType table: an array of pointers to Il2CppType structs.
+#[derive(Clone, Copy)]
+struct Types {
+    addr: u64,
+    count: u64,
 }
 
 /// Pull `global-metadata.dat` and a `libil2cpp.so` of any ABI out of APKs, split APKs or
@@ -795,6 +815,7 @@ impl Game {
             regs: None,
             classes: Vec::new(),
             usages: HashMap::new(),
+            types: None,
         };
         g_.relocs();
 
@@ -978,6 +999,21 @@ impl Game {
             g_.usages = usage_map(&g_, meta);
         }
         if dump {
+            // the types table: the registration's, or its own scan when the registration
+            // was not found — field names, attrs (static/const) and the offset fallback
+            // all need it
+            g_.types = g_.regs.as_ref().map(|r| Types {
+                addr: r.types,
+                count: r.num_types,
+            }).filter(|t| t.count > 0 && g_.off(t.addr).is_some());
+            if g_.types.is_none() {
+                g_.types = g_.find_types(meta);
+                if g_.types.is_some() {
+                    crate::note!(
+                        "types table found by its own scan (the metadata registration was not)"
+                    );
+                }
+            }
             g_.classes = dump_classes(&g_, meta);
         }
         Ok(g_)
@@ -1203,6 +1239,92 @@ impl Game {
             }
         }
         (best.0 >= total).then_some(best.1)
+    }
+
+    /// The Il2CppType table located on its own, when the metadata registration was not
+    /// found: the longest run of pointers to Il2CppType structs ({data, bits} whose type
+    /// byte is a real il2cpp type kind), validated by the typedefs' own byval indices —
+    /// types[byval(t)] must point back at typedef t for class/valuetype entries.
+    fn find_types(&self, meta: &Meta) -> Option<Types> {
+        let p = self.arch.ptr() as usize;
+        let tds = meta.sec[TYPEDEFS];
+        // (byval type index, typedef index) samples
+        let samples: Vec<(u64, u64)> = (0..meta.td_count as u64)
+            .map(|t| {
+                let o = tds.0 + t as usize * meta.lay.typedef_rec;
+                (u(&meta.md, o + meta.lay.td_byval, 4), t)
+            })
+            .filter(|(b, _)| *b != 0xffff_ffff)
+            .take(4096)
+            .collect();
+        let sane_bits = |tp: u64| -> Option<u32> {
+            let o = self.off(tp)?;
+            let bits = u(&self.so, o + p, 4) as u32;
+            (1..=0x1e).contains(&((bits >> 16) & 0xff)).then_some(bits)
+        };
+        let validate = |start: u64, run: u64| -> bool {
+            if run < 4 || samples.is_empty() {
+                return false;
+            }
+            let mut hit = 0;
+            let mut seen = 0;
+            for &(byval, td) in &samples {
+                if byval >= run {
+                    continue;
+                }
+                seen += 1;
+                let tp = self.read(start + byval * p as u64);
+                if let Some(bits) = sane_bits(tp)
+                    && matches!((bits >> 16) & 0xff, 0x11 | 0x12)
+                    && self.read(tp) == td
+                {
+                    hit += 1;
+                }
+            }
+            seen > 0 && hit * 10 >= seen * 8 // >= 80% of the samples that fall inside
+        };
+        let mut best: Option<(u64, u64)> = None;
+        for sc in self.data_secs() {
+            let d = self
+                .so
+                .get(sc.off as usize..(sc.off + sc.size) as usize)
+                .unwrap_or_default();
+            let (mut run, mut start) = (0u64, 0u64);
+            let flush = |run: u64, start: u64, best: &mut Option<(u64, u64)>| {
+                if run > best.map_or(0, |b| b.1) && validate(start, run) {
+                    *best = Some((start, run));
+                }
+            };
+            for o in (0..d.len().saturating_sub(p - 1)).step_by(p) {
+                let addr = sc.addr + o as u64;
+                let v = self.read(addr);
+                if v != 0 && sane_bits(v).is_some() {
+                    if run == 0 {
+                        start = addr;
+                    }
+                    run += 1;
+                } else {
+                    flush(run, start, &mut best);
+                    run = 0;
+                }
+            }
+            flush(run, start, &mut best);
+        }
+        best.map(|(addr, count)| Types { addr, count })
+    }
+
+    /// The Il2CppType struct at a types-table index: (its data word, its bits word).
+    fn type_at(&self, idx: u64) -> Option<(u64, u32)> {
+        let t = self.types?;
+        if idx >= t.count {
+            return None;
+        }
+        let tp = self.read(t.addr + idx * self.arch.ptr());
+        let o = self.off(tp)?;
+        Some((
+            self.read(tp),
+            u(&self.so, o + self.arch.ptr() as usize, 4) as u32,
+        ))
     }
 
     fn relocs(&mut self) {
@@ -1614,24 +1736,16 @@ fn thumb_mask16(x: u16) -> u16 {
 /// the metadata's own tables (typedef names, generic parameter names).
 struct Namer<'a> {
     g: &'a Game,
-    regs: Option<&'a Regs>,
     td_names: Vec<String>,
     generics: Vec<String>,
 }
 
 impl<'a> Namer<'a> {
     fn ty(&self, idx: u64, depth: u8) -> String {
-        let Some(r) = self.regs else {
-            return format!("type#{idx}");
-        };
-        if idx >= r.num_types {
-            return format!("type#{idx}");
+        match self.g.type_at(idx) {
+            Some((data, bits)) => self.bits(data, bits, depth),
+            None => format!("type#{idx}"),
         }
-        let tp = self.g.read(r.types + idx * self.g.arch.ptr());
-        if self.g.off(tp).is_none() {
-            return format!("type#{idx}");
-        }
-        self.at(tp, depth)
     }
 
     /// An Il2CppType struct the binary points at directly: { data, bits }, the type in
@@ -1643,6 +1757,11 @@ impl<'a> Namer<'a> {
             .g
             .off(tp)
             .map_or(0, |o| u(&self.g.so, o + p as usize, 4) as u32);
+        self.bits(data, bits, depth)
+    }
+
+    fn bits(&self, data: u64, bits: u32, depth: u8) -> String {
+        let p = self.g.arch.ptr();
         let ty = (bits >> 16) & 0xff;
         if depth > 3 {
             return "?".into();
@@ -1716,9 +1835,133 @@ impl<'a> Namer<'a> {
     }
 }
 
-/// Classes for the dump: field names, resolved types and offsets. Without the metadata
-/// registration (not found, or the binary is stripped beyond recognition) fields still
-/// list their names, types fall back to `type#N`, offsets to null.
+/// The offset fallback, for binaries whose field-offset tables were not found (or whose
+/// registration the signature scan missed): field order, primitive type sizes, alignment
+/// and the inheritance chain, exactly what il2cpp's own layout pass would do. Generic
+/// instantiations count as pointer-sized and explicit packing sizes (the typedef
+/// bitfield's bits 7-10) are honored; value-type fields start at 0 while class fields
+/// start after the 2-pointer object header. Marked `computed` in the dump: an estimate,
+/// not ground truth.
+/// One computed class layout: (instance size, alignment, per-field instance offsets —
+/// None for statics and consts).
+type ComputedLayout = (i64, i64, Vec<Option<i64>>);
+
+fn computed_layout(
+    g: &Game,
+    meta: &Meta,
+    t: u32,
+    depth: u8,
+    memo: &mut HashMap<u32, Option<ComputedLayout>>,
+) -> Option<ComputedLayout> {
+    if depth > 16 {
+        return None;
+    }
+    if let Some(m) = memo.get(&t) {
+        return m.clone();
+    }
+    memo.insert(t, None); // in-progress marker: breaks inheritance cycles
+    let (md, sec, lay) = (&meta.md, &meta.sec, &meta.lay);
+    let o = sec[TYPEDEFS].0 + t as usize * lay.typedef_rec;
+    let bitfield = u(md, o + lay.td_bitfield, 4);
+    let (valuetype, is_enum) = (bitfield & 1 == 1, bitfield & 2 != 0);
+    let p = g.arch.ptr() as i64;
+    let (fstart, fcount) = (
+        u(md, o + lay.td_field_start, 4) as usize,
+        u(md, o + lay.td_field_count, 2) as usize,
+    );
+    let fields: Vec<u64> = (0..fcount)
+        .map(|i| {
+            let fo = sec[FIELDS].0 + (fstart + i) * lay.field_rec;
+            u(md, fo + lay.f_type, lay.type_w)
+        })
+        .collect();
+    // explicit packing (bit 11 clear = specified): one of 0,1,2,4,8,16,32,64,128
+    let pack_idx = (bitfield >> 6) & 0xf;
+    let packing = if bitfield & (1 << 10) != 0 || pack_idx > 8 {
+        None
+    } else {
+        let v = [0i64, 1, 2, 4, 8, 16, 32, 64, 128][pack_idx as usize];
+        (v > 0).then_some(v)
+    };
+    let mut result = None;
+    if is_enum {
+        // an enum's fields are named constants: the size and alignment of the underlying type
+        if let Some(e) = lay.td_element
+            && let Some((_, bits)) = g.type_at(u(md, o + e, lay.type_w))
+        {
+            let (sz, al) = primitive_size(bits, p);
+            result = Some((sz, al, vec![None; fcount]));
+        }
+    } else {
+        // the inheritance chain: a class starts after the 2-pointer object header plus
+        // its parent's instance fields; a value type starts at 0
+        let mut cur = if valuetype { 0 } else { 2 * p };
+        if !valuetype {
+            let parent_ty = u(md, o + lay.td_parent, lay.type_w);
+            if let Some((data, bits)) = g
+                .type_at(parent_ty)
+                .filter(|_| parent_ty != (1u64 << (8 * lay.type_w as u64)) - 1)
+                && matches!((bits >> 16) & 0xff, 0x11 | 0x12)
+                && let Some((ps, _pa, _)) =
+                    computed_layout(g, meta, data as u32, depth + 1, memo)
+            {
+                cur = ps;
+            }
+        }
+        let mut max_align = if valuetype { 1 } else { p };
+        let mut offs = Vec::with_capacity(fcount);
+        for &ft in &fields {
+            // statics and consts have no instance storage; the attrs come from the
+            // field's Il2CppType (FIELD_ATTRIBUTE_STATIC 0x10, LITERAL 0x40)
+            if let Some((_, bits)) = g.type_at(ft)
+                && bits & 0xffff & (0x10 | 0x40) != 0
+            {
+                offs.push(None);
+                continue;
+            }
+            let (sz, mut al) = match g.type_at(ft) {
+                // a value-type field: its own layout, recursively (align included)
+                Some((d, bits)) if (bits >> 16) & 0xff == 0x11 => computed_layout(
+                    g, meta, d as u32, depth + 1, memo,
+                )
+                .map_or((p, p), |(s, a, _)| (s, a)),
+                Some((_, bits)) => primitive_size(bits, p),
+                None => (p, p),
+            };
+            if let Some(pk) = packing {
+                al = al.min(pk);
+            }
+            al = al.max(1);
+            let off = (cur + al - 1) / al * al;
+            offs.push(Some(off));
+            cur = off + sz.max(1);
+            max_align = max_align.max(al);
+        }
+        let size = (cur + max_align - 1) / max_align * max_align;
+        result = Some((size, max_align, offs));
+    }
+    memo.insert(t, result.clone());
+    result
+}
+
+/// (size, alignment) of the kinds an Il2CppType can hold; `p` is the pointer size for
+/// the reference kinds (classes, strings, arrays, pointers, generics).
+fn primitive_size(bits: u32, p: i64) -> (i64, i64) {
+    match (bits >> 16) & 0xff {
+        0x01 => (0, 1),                    // void
+        0x02 | 0x04 | 0x05 => (1, 1),      // bool, sbyte, byte
+        0x03 | 0x06 | 0x07 => (2, 2),      // char (UTF-16), short, ushort
+        0x08 | 0x09 | 0x0c => (4, 4),      // int, uint, float
+        0x0a | 0x0b | 0x0d => (8, 8),      // long, ulong, double
+        _ => (p, p),
+    }
+}
+
+/// Classes for the dump: field names, resolved types and offsets. The types table (the
+/// registration's, or its own scan when the registration was not found) names types and
+/// carries the field attrs; offsets come from the binary's field-offset tables when
+/// readable, else they are computed from field order, type sizes, alignment and the
+/// inheritance chain (marked `computed` — an estimate).
 fn dump_classes(g: &Game, meta: &Meta) -> Vec<ClassDef> {
     let (md, sec, lay) = (&meta.md, &meta.sec, &meta.lay);
     let s = |i: u64| cstr(md, sec[STRINGS].0 + i as usize).to_string();
@@ -1738,7 +1981,6 @@ fn dump_classes(g: &Game, meta: &Meta) -> Vec<ClassDef> {
         .collect();
     let namer = Namer {
         g,
-        regs: g.regs.as_ref(),
         td_names,
         generics,
     };
@@ -1753,7 +1995,8 @@ fn dump_classes(g: &Game, meta: &Meta) -> Vec<ClassDef> {
             )
         })
         .collect();
-    let have = g.regs.is_some();
+    let have = g.types.is_some();
+    let mut layouts: HashMap<u32, Option<ComputedLayout>> = HashMap::new();
     let mut out = Vec::new();
     for t in 0..meta.td_count as u64 {
         let o = sec[TYPEDEFS].0 + t as usize * lay.typedef_rec;
@@ -1777,14 +2020,39 @@ fn dump_classes(g: &Game, meta: &Meta) -> Vec<ClassDef> {
                 Some((0..fcount).map(|i| u(&g.so, n + i * 4, 4) as i32).collect())
             })
             .unwrap_or_default();
+        let binary_offsets = offs.len() == fcount;
+        // the binary sizes table, else the computed layout's size
         let size = g.regs.as_ref().and_then(|r| {
             let szp = g.read(r.sizes + t * g.arch.ptr());
             g.off(szp).map(|n| u(&g.so, n, 4) as i64)
         });
+        let computed = (!binary_offsets || size.is_none())
+            .then(|| computed_layout(g, meta, t as u32, 0, &mut layouts));
+        let (size, size_computed) = match (size, computed.as_ref().and_then(|c| c.as_ref())) {
+            (Some(s), _) => (Some(s), false),
+            (None, Some((cs, _, _))) => (Some(*cs), true),
+            (None, None) => (None, false),
+        };
         let mut fields = Vec::new();
         for i in 0..fcount {
             let fo = sec[FIELDS].0 + (fstart + i) * lay.field_rec;
             let ftype = u(md, fo + lay.f_type, lay.type_w);
+            let (attrs_static, attrs_const) = match g.type_at(ftype) {
+                Some((_, bits)) => (bits & 0x10 != 0, bits & 0x40 != 0),
+                None => (false, false),
+            };
+            // the offset: the binary table when readable (negative = static, no storage);
+            // else the computed layout (statics/consts skipped there)
+            let offset = if offs.get(i).is_some_and(|&v| v >= 0) {
+                Some(offs[i] as i64)
+            } else if let Some(Some((_, _, cofs))) =
+                computed.as_ref().filter(|_| !binary_offsets)
+                && let Some(off) = cofs.get(i).copied().flatten()
+            {
+                Some(off)
+            } else {
+                None
+            };
             fields.push(FieldDef {
                 name: s(u(md, fo + lay.f_name, 4)),
                 type_name: if have {
@@ -1792,8 +2060,10 @@ fn dump_classes(g: &Game, meta: &Meta) -> Vec<ClassDef> {
                 } else {
                     format!("type#{ftype}")
                 },
-                offset: offs.get(i).map(|&v| v as i64),
+                offset,
                 token: u(md, fo + lay.f_token, 4) as u32,
+                static_: attrs_static || offs.get(i).is_some_and(|&v| v < 0),
+                const_: attrs_const,
             });
         }
         out.push(ClassDef {
@@ -1816,6 +2086,14 @@ fn dump_classes(g: &Game, meta: &Meta) -> Vec<ClassDef> {
                 .then(|| namer.ty(u(md, o + lay.td_parent, lay.type_w), 2))
                 .filter(|p| !p.starts_with("type#")),
             size,
+            size_computed,
+            offsets: if binary_offsets {
+                "binary"
+            } else if fields.iter().any(|f| f.offset.is_some()) {
+                "computed"
+            } else {
+                ""
+            },
             fields,
         });
     }

@@ -407,12 +407,12 @@ fn unsupported_version_is_rejected() {
 // them. Header lengths double as the subversion signal (the first section sits at 248
 // for v24.0, 272 for v24.1, 264 for v24.2+; v27-v29 headers are 256).
 fn build_meta_pre38(ver: u32, sub: u8) -> Vec<u8> {
-    let (td_rec, td_parent, td_fs, td_ms, td_mc, td_fc, td_tok, m_rec, m_tok, m_midx, f_rec, f_tok, i_rec) =
+    let (td_rec, td_parent, td_fs, td_ms, td_mc, td_fc, td_bit, td_tok, m_rec, m_tok, m_midx, f_rec, f_tok, i_rec) =
         match (ver, sub) {
-            (24, 0) => (104, 24, 48, 52, 80, 84, 100, 56, 44, Some(24usize), 16, 12, 32),
-            (24, 1) => (100, 20, 44, 48, 76, 80, 96, 52, 40, Some(20), 12, 8, 40),
-            (24, _) => (92, 20, 36, 40, 68, 72, 88, 32, 20, None, 12, 8, 40),
-            (27, _) | (29, _) => (88, 16, 32, 36, 64, 68, 84, 32, 20, None, 12, 8, 40),
+            (24, 0) => (104, 24, 48, 52, 80, 84, 96, 100, 56, 44, Some(24usize), 16, 12, 32),
+            (24, 1) => (100, 20, 44, 48, 76, 80, 92, 96, 52, 40, Some(20), 12, 8, 40),
+            (24, _) => (92, 20, 36, 40, 68, 72, 84, 88, 32, 20, None, 12, 8, 40),
+            (27, _) | (29, _) => (88, 16, 32, 36, 64, 68, 80, 84, 32, 20, None, 12, 8, 40),
             _ => panic!("not a pre-v38 family"),
         };
     let mut strings = Vec::new();
@@ -429,6 +429,7 @@ fn build_meta_pre38(ver: u32, sub: u8) -> Vec<u8> {
     );
     let (s_ns, s_player) = (sid("Game", &mut strings), sid("Player", &mut strings));
     let (s_health, s_position) = (sid("health", &mut strings), sid("position", &mut strings));
+    let (s_counter, s_max) = (sid("counter", &mut strings), sid("MAX", &mut strings));
     let (s_get, s_add, s_mono) = (
         sid("get_health", &mut strings),
         sid("add_health", &mut strings),
@@ -444,11 +445,14 @@ fn build_meta_pre38(ver: u32, sub: u8) -> Vec<u8> {
         lits_data.extend_from_slice(l.as_bytes());
     }
 
-    // fields: name, typeIndex, [customAttributeIndex for v24.0], token
+    // fields: name, typeIndex, [customAttributeIndex for v24.0], token. counter is a
+    // static int and MAX a const int (their attrs live in the binary's Il2CppType)
     let mut fields = Vec::new();
     for (name, ty, tok) in [
         (s_health, 2u32, 0x0400_0001u32),
         (s_position, 3, 0x0400_0002),
+        (s_counter, 4, 0x0400_0003),
+        (s_max, 5, 0x0400_0004),
     ] {
         let mut r = vec![0u8; f_rec];
         r[0..4].copy_from_slice(&(name as u32).to_le_bytes());
@@ -477,9 +481,16 @@ fn build_meta_pre38(ver: u32, sub: u8) -> Vec<u8> {
         methods.extend_from_slice(&r);
     }
 
-    // typedefs: -1 by default, then the fields this code reads at the family offsets
+    // typedefs: -1 by default, then the fields this code reads at the family offsets.
+    // byval points at the class's own entry in the binary's types table (the anchor the
+    // standalone types scan validates against).
+    let byval_off = match (ver, sub) {
+        (24, 0) => 12,
+        _ => 8,
+    };
     let td_rec_build = |name: u64,
                         ns: u64,
+                        byval: u32,
                         parent: i32,
                         fs: u32,
                         fc: u32,
@@ -490,17 +501,19 @@ fn build_meta_pre38(ver: u32, sub: u8) -> Vec<u8> {
         let mut r = vec![0xffu8; td_rec];
         r[0..4].copy_from_slice(&(name as u32).to_le_bytes());
         r[4..8].copy_from_slice(&(ns as u32).to_le_bytes());
+        r[byval_off..byval_off + 4].copy_from_slice(&byval.to_le_bytes());
         r[td_parent..td_parent + 4].copy_from_slice(&parent.to_le_bytes());
         r[td_fs..td_fs + 4].copy_from_slice(&fs.to_le_bytes());
         r[td_ms..td_ms + 4].copy_from_slice(&ms.to_le_bytes());
         r[td_mc..td_mc + 2].copy_from_slice(&(mc as u16).to_le_bytes());
         r[td_fc..td_fc + 2].copy_from_slice(&(fc as u16).to_le_bytes());
+        r[td_bit..td_bit + 4].copy_from_slice(&0u32.to_le_bytes()); // bitfield: a plain class
         r[td_tok..td_tok + 4].copy_from_slice(&tok.to_le_bytes());
         r.to_vec()
     };
     let mut tds = Vec::new();
-    tds.extend(td_rec_build(s_player, s_ns, 1, 0, 2, 0, 2, 0x0200_0001));
-    tds.extend(td_rec_build(s_mono, s_mono_ns, -1, 0, 0, 0, 0, 0x0200_0002));
+    tds.extend(td_rec_build(s_player, s_ns, 0, 1, 0, 4, 0, 2, 0x0200_0001));
+    tds.extend(td_rec_build(s_mono, s_mono_ns, 1, -1, 0, 0, 0, 0, 0x0200_0002));
 
     // two images: the token check that tells v24.0 from v24.1 needs a second record
     let mut images = Vec::new();
@@ -639,7 +652,7 @@ fn arm32_dump_pre38() -> Vec<u8> {
     // Slots 14/15: metadataUsagesCount / metadataUsages (pre-27)
     let regs: [u32; 16] = {
         let mut r = [0u32; 16];
-        r[6] = 4; // numTypes
+        r[6] = 6; // numTypes
         r[7] = 0x400; // types ptr
         r[10] = 2; // fieldOffsetsCount
         r[11] = 0x520; // fieldOffsets ptr
@@ -653,23 +666,33 @@ fn arm32_dump_pre38() -> Vec<u8> {
         put(&mut so, 0x300 + i * 4, &v.to_le_bytes());
     }
     // the usages array: zeroed slots (the runtime resolves them lazily)
-    // types array: Player (class), MonoBehaviour (class), int, int[]
-    for (i, at) in [0x410u32, 0x420, 0x430, 0x440].iter().enumerate() {
+    // types array (6 entries at 0x400-0x418): Player (class), MonoBehaviour (class), int,
+    // int[], int with FIELD_ATTRIBUTE_STATIC attrs 0x10, int with LITERAL (const) attrs
+    // 0x40 — a field's flags live in its type's attrs. Structs follow at 0x430+.
+    let types: [u32; 6] = [0x430, 0x438, 0x440, 0x448, 0x450, 0x458];
+    for (i, at) in types.iter().enumerate() {
         put(&mut so, 0x400 + i * 4, &at.to_le_bytes());
     }
     let ty = |so: &mut [u8], at: usize, data: u32, ty_: u32| {
         put(so, at, &data.to_le_bytes());
         put(so, at + 4, &(ty_ << 16).to_le_bytes());
     };
-    ty(&mut so, 0x410, 0, 0x12); // CLASS Game.Player
-    ty(&mut so, 0x420, 1, 0x12); // CLASS UnityEngine.MonoBehaviour
-    ty(&mut so, 0x430, 0, 0x08); // int
-    ty(&mut so, 0x440, 0x448, 0x1d); // SZARRAY -> element at 0x448
-    ty(&mut so, 0x448, 0, 0x08); // int
+    let ty_attrs = |so: &mut [u8], at: usize, data: u32, ty_: u32, attrs: u32| {
+        put(so, at, &data.to_le_bytes());
+        put(so, at + 4, &((ty_ << 16) | attrs).to_le_bytes());
+    };
+    ty(&mut so, 0x430, 0, 0x12); // CLASS Game.Player
+    ty(&mut so, 0x438, 1, 0x12); // CLASS UnityEngine.MonoBehaviour
+    ty(&mut so, 0x440, 0, 0x08); // int
+    ty(&mut so, 0x448, 0x460, 0x1d); // SZARRAY -> element at 0x460
+    ty_attrs(&mut so, 0x450, 0, 0x08, 0x10); // int + FIELD_ATTRIBUTE_STATIC
+    ty_attrs(&mut so, 0x458, 0, 0x08, 0x40); // int + FIELD_ATTRIBUTE_LITERAL (const)
+    ty(&mut so, 0x460, 0, 0x08); // int (the array element)
     put(&mut so, 0x520, &0x530u32.to_le_bytes());
     put(&mut so, 0x524, &0u32.to_le_bytes());
-    put(&mut so, 0x530, &0x18u32.to_le_bytes());
-    put(&mut so, 0x534, &0x1cu32.to_le_bytes());
+    for (i, v) in [0x18u32, 0x1c, 0x0, 0xffff_ffff].iter().enumerate() {
+        put(&mut so, 0x530 + i * 4, &v.to_le_bytes());
+    }
     put(&mut so, 0x600, &0x610u32.to_le_bytes());
     put(&mut so, 0x604, &0u32.to_le_bytes());
     put(&mut so, 0x610, &0x20u32.to_le_bytes());
@@ -909,3 +932,57 @@ fn flat_dump_picks_the_arch_with_methods() {
     assert_eq!(g.methods.len(), 1);
 }
 
+
+#[test]
+fn types_scan_and_computed_offsets_when_registration_missing() {
+    // the registration is gone (no anchor slot holds the td count): the types table is
+    // found by its own scan and the offsets/sizes come out of the layout engine
+    let mut so = arm32_dump_pre38();
+    // break the metadata-registration anchor (slot 12 at 0x330) and its arrays
+    for at in [0x330u32] {
+        so[at as usize..at as usize + 4].copy_from_slice(&0u32.to_le_bytes());
+    }
+    let g = Game::new(&build_meta_pre38(24, 2), so, None, true).unwrap();
+    assert!(g.regs.is_none(), "the anchor is gone");
+    let player = g.classes.iter().find(|c| c.name == "Game.Player").unwrap();
+    // health @ 8 (parent MonoBehaviour's computed size: 2-pointer header on arm32),
+    // position @ 12 (int[] = pointer), size 16 — all marked computed
+    assert_eq!(player.offsets, "computed");
+    assert_eq!(player.size, Some(16));
+    assert!(player.size_computed);
+    assert_eq!(player.fields[0].name, "health");
+    assert_eq!(player.fields[0].offset, Some(8));
+    assert_eq!(player.fields[0].type_name, "int");
+    assert!(!player.fields[0].static_);
+    assert_eq!(player.fields[1].name, "position");
+    assert_eq!(player.fields[1].offset, Some(12));
+    assert_eq!(player.fields[1].type_name, "int[]");
+    // static counter and const MAX have no instance storage
+    assert_eq!(player.fields[2].name, "counter");
+    assert!(player.fields[2].static_);
+    assert_eq!(player.fields[2].offset, None);
+    assert_eq!(player.fields[3].name, "MAX");
+    assert!(player.fields[3].const_);
+    // the parent still resolves through the scanned types table
+    assert_eq!(player.parent.as_deref(), Some("UnityEngine.MonoBehaviour"));
+}
+
+#[test]
+fn binary_offsets_mark_static_and_const() {
+    // with the registration found, offsets come from the binary tables; statics carry
+    // their static-area offset, a negative entry marks "no storage"
+    let g = Game::new(&build_meta_pre38(24, 2), arm32_dump_pre38(), None, true).unwrap();
+    assert!(g.regs.is_some());
+    let player = g.classes.iter().find(|c| c.name == "Game.Player").unwrap();
+    assert_eq!(player.offsets, "binary");
+    assert_eq!(player.size, Some(0x20));
+    assert!(!player.size_computed);
+    assert_eq!(player.fields[0].offset, Some(0x18));
+    assert!(!player.fields[0].static_);
+    assert_eq!(player.fields[2].name, "counter");
+    assert!(player.fields[2].static_);
+    assert_eq!(player.fields[2].offset, Some(0));
+    assert_eq!(player.fields[3].name, "MAX");
+    assert!(player.fields[3].const_);
+    assert_eq!(player.fields[3].offset, None);
+}

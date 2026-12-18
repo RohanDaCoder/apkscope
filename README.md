@@ -532,8 +532,12 @@ Nothing is signed unless you call `sign`. Fallible functions return `apkscope_co
   libil2cpp (no ELF headers, addresses become file offsets) load through `--so`. Single-byte-XOR'd
   metadata or literal data is detected and decoded; stronger ciphers are reported, not cracked.
   The Unity version falls back to an estimate from the metadata version when the .so string is
-  stripped. `--field`/`--type` offsets come from the binary's field-offset tables when found, else
-  they read as `type#N`/null. Generic instantiations print with up to four type arguments.
+  stripped. `--field`/`--type` offsets come from the binary's field-offset tables when found;
+  when the registration is missing, the types table is located by its own scan (validated by the
+  typedefs' byval indices) and offsets/sizes are computed from field order, type sizes, alignment
+  and inheritance, marked `computed` in text and JSON; fields are flagged `static`/`const` from
+  the type attrs, and without any types table they read as `type#N`/null. Generic instantiations
+  print with up to four type arguments.
 - The `http` Frida preset hooks OkHttp 3/4 by its public class names and the platform's
   HttpURLConnection; an OkHttp renamed by R8, Cronet or a native HTTP stack are not seen (the
   preset logs what it hooked). It is checked for syntax, not yet on a device. `frida-server` names
