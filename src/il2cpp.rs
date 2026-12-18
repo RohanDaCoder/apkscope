@@ -1805,6 +1805,23 @@ impl Game {
         out
     }
 
+    /// A method whose body is an immediate return (or padding): no logic worth a signature
+    /// or a hook. Marked `[empty]` in listings and `empty` in JSON.
+    pub fn method_empty(&self, m: &Method) -> bool {
+        let Some(o) = self.off(m.addr) else {
+            return false;
+        };
+        let d = self.so.get(o..(o + 8).min(self.so.len())).unwrap_or_default();
+        if d.is_empty() || d.iter().all(|&b| b == 0) {
+            return true;
+        }
+        match (self.arch, m.thumb) {
+            (Arch::Arm64, _) => d.len() >= 4 && d[..4] == [0xc0, 0x03, 0x5f, 0xd6], // ret
+            (Arch::Arm32, true) => d.len() >= 2 && d[..2] == [0x70, 0x47], // bx lr
+            (Arch::Arm32, false) => d.len() >= 4 && d[..4] == [0x1e, 0xff, 0x2f, 0xe1], // bx lr
+        }
+    }
+
     /// End of the method body starting at `addr` (the next method's start, capped).
     pub fn end_of(&self, addr: u64) -> u64 {
         let i = self.methods.partition_point(|m| m.addr <= addr);
@@ -1884,6 +1901,185 @@ impl Game {
                 .collect::<Vec<_>>()
                 .join(" "),
         )
+    }
+}
+
+/// One --aob entry after deduplication: every method that resolves to the same signature
+/// (identical code folding shares one body) joins the same row.
+pub struct AobSig {
+    pub methods: Vec<String>,
+    pub image: String,
+    pub addr: u64,
+    pub thumb: bool,
+    pub empty: bool,
+    pub pattern: String,
+}
+
+impl Game {
+    /// The --aob rows: masked signatures per method, filtered by class / method /
+    /// namespace text, deduplicated by (address, pattern) — methods sharing one code
+    /// body share a signature — and marked thumb / empty.
+    pub fn aob_sigs(&self, len: usize, filter: Option<&str>) -> Vec<AobSig> {
+        let want = |m: &Method| {
+            filter.is_none_or(|f| {
+                m.name.to_lowercase().contains(&f.to_lowercase())
+                    || m.image.to_lowercase().contains(&f.to_lowercase())
+            })
+        };
+        let mut rows: Vec<AobSig> = Vec::new();
+        let mut by_key: HashMap<(u64, String), usize> = HashMap::new();
+        for m in &self.methods {
+            if !want(m) {
+                continue;
+            }
+            let Some(pattern) = self.aob(m, len) else {
+                continue;
+            };
+            let key = (m.addr, pattern.clone());
+            match by_key.get(&key) {
+                Some(&i) => rows[i].methods.push(m.name.clone()),
+                None => {
+                    by_key.insert(key, rows.len());
+                    rows.push(AobSig {
+                        methods: vec![m.name.clone()],
+                        image: m.image.clone(),
+                        addr: m.addr,
+                        thumb: m.thumb,
+                        empty: self.method_empty(m),
+                        pattern,
+                    });
+                }
+            }
+        }
+        rows
+    }
+
+    /// The default text line of one --aob row.
+    pub fn aob_line(&self, r: &AobSig) -> String {
+        let marks = format!(
+            "{}{}{}",
+            if r.thumb { "  [thumb]" } else { "" },
+            if r.empty { "  [empty]" } else { "" },
+            if r.methods.len() > 1 {
+                format!("  (+{} share this code)", r.methods.len() - 1)
+            } else {
+                String::new()
+            }
+        );
+        format!(
+            "0x{:x}  {}  {}{marks}  {}",
+            r.addr, r.image, r.methods[0], r.pattern
+        )
+    }
+
+    /// The CSV export of --aob rows (addr,mode,methods,image,empty,aob).
+    pub fn aob_csv(&self, sigs: &[AobSig]) -> String {
+        let mut out = String::from("addr,mode,methods,image,empty,aob\n");
+        for r in sigs {
+            out.push_str(&format!(
+                "0x{:x},{},{},\"{}\",{},\"{}\"\n",
+                r.addr,
+                match self.arch {
+                    Arch::Arm64 => "arm64",
+                    Arch::Arm32 if r.thumb => "thumb",
+                    Arch::Arm32 => "arm",
+                },
+                r.methods
+                    .iter()
+                    .map(|m| m.replace(',', ";"))
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+                r.image,
+                r.empty,
+                r.pattern.replace('"', "\"\"")
+            ));
+        }
+        out
+    }
+
+    /// A C header table of --aob rows: one (sig, mask) byte pair per signature, a struct
+    /// array indexing them, mask 0x00 = wildcard.
+    pub fn aob_cpp(&self, sigs: &[AobSig]) -> String {
+        let (unity, _) = self.unity.clone().unwrap_or(("?".into(), false));
+        let mut out = format!(
+            "// apkscope il2cpp AOB signatures — metadata v{}, unity {unity}, {}\n",
+            self.meta_detail,
+            self.arch.name()
+        );
+        out.push_str("// mask 0xFF = the byte must match, 0x00 = wildcard (?? in the text form)\n");
+        out.push_str("typedef struct { const char *name; const unsigned char *sig, *mask; unsigned len; unsigned long addr; } aob_sig_t;\n");
+        out.push_str("static const aob_sig_t AOB[] = {\n");
+        let mut bodies = String::new();
+        for r in sigs {
+            let label: String = r.methods[0]
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                .collect();
+            let mut sig = format!("static const unsigned char sig_{label}[] = {{");
+            let mut mask = format!("static const unsigned char mask_{label}[] = {{");
+            for part in r.pattern.split(' ') {
+                if part == "??" {
+                    sig.push_str("0x00,");
+                    mask.push_str("0x00,");
+                } else {
+                    sig.push_str(&format!("0x{part},"));
+                    mask.push_str("0xFF,");
+                }
+            }
+            bodies.push_str(&format!(
+                "{sig}}};\nstatic const unsigned char mask_{label}[] = {{{mask}}};\n",
+                sig = sig.trim_end_matches(','),
+                mask = mask.trim_end_matches(','),
+            ));
+            out.push_str(&format!(
+                "    {{ \"{}\", sig_{label}, mask_{label}, {}, 0x{:x} }},\n",
+                r.methods.join(" | "),
+                r.pattern.split(' ').count(),
+                r.addr
+            ));
+        }
+        out.push_str("};\n");
+        out.push_str(&bodies);
+        out
+    }
+
+    /// A C# table of --aob rows: Sig/Mask byte and bool arrays per signature.
+    pub fn aob_cs(&self, sigs: &[AobSig]) -> String {
+        let (unity, _) = self.unity.clone().unwrap_or(("?".into(), false));
+        let mut out = format!(
+            "// apkscope il2cpp AOB signatures — metadata v{}, unity {unity}, {}\n",
+            self.meta_detail,
+            self.arch.name()
+        );
+        out.push_str("// Mask[i] = false: Sig[i] is a wildcard\n");
+        out.push_str("public static class Aob {\n");
+        for r in sigs {
+            let label: String = r.methods[0]
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                .collect();
+            let mut sig = String::from("new byte[] {");
+            let mut mask = String::from("new bool[] {");
+            for part in r.pattern.split(' ') {
+                if part == "??" {
+                    sig.push_str("0x00,");
+                    mask.push_str("false,");
+                } else {
+                    sig.push_str(&format!("0x{part},"));
+                    mask.push_str("true,");
+                }
+            }
+            out.push_str(&format!(
+                "    public const string {}_Name = \"{}\"; // 0x{:x}\n    public static readonly byte[] {label}_Sig = {}}};\n    public static readonly bool[] {label}_Mask = {}}};\n",
+                label.to_uppercase(),
+                r.methods.join(" | "),
+                r.addr,
+                sig.trim_end_matches(','),
+                mask.trim_end_matches(',')
+            ));
+        }
+        out.push_str("}\n");
+        out
     }
 }
 

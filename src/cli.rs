@@ -736,6 +736,12 @@ pub struct Il2cppArgs {
     /// export an array-of-bytes scan signature per method (immediates and relocated words masked); optional length in bytes
     #[arg(long, value_name = "LEN", num_args = 0..=1, default_missing_value = "32")]
     pub aob: Option<usize>,
+    /// with --aob: keep only methods whose Namespace.Class::Method contains this text
+    #[arg(long = "aob-filter", value_name = "TEXT")]
+    pub aob_filter: Option<String>,
+    /// with --aob: the export format — text (default), json, csv, cpp (a C header table) or cs (a C# table)
+    #[arg(long = "aob-format", value_name = "FMT", default_value = "text")]
+    pub aob_format: String,
 }
 
 #[derive(Args)]

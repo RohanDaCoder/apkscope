@@ -220,6 +220,22 @@ fn il2cpp() {
     parses_as(&["il2cpp", "a.apk", "--aob"], |c| {
         assert!(matches!(c, Cmd::Il2cpp(_)))
     });
+    parses_as(
+        &[
+            "il2cpp",
+            "a.apk",
+            "--aob",
+            "--aob-filter",
+            "Player",
+            "--aob-format",
+            "cpp",
+        ],
+        |c| assert!(matches!(c, Cmd::Il2cpp(_))),
+    );
+    parses_as(
+        &["il2cpp", "a.apk", "--aob", "32", "--aob-format", "cs"],
+        |c| assert!(matches!(c, Cmd::Il2cpp(_))),
+    );
 }
 
 #[test]

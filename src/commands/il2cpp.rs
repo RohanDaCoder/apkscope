@@ -49,37 +49,24 @@ fn run(a: &Il2cppArgs, g: crate::il2cpp::Game) -> Result<(), String> {
         );
     }
     if let Some(len) = a.aob {
-        let mut rows = Vec::new();
-        for m in &g.methods {
-            if let Some(pattern) = g.aob(m, len) {
-                rows.push((
-                    format!("0x{:x}  {}  {}  {pattern}", m.addr, m.image, m.name),
-                    json!({
-                        "addr": format!("0x{:x}", m.addr),
-                        "image": m.image,
-                        "method": m.name,
-                        "thumb": m.thumb,
-                        "aob": pattern,
-                    }),
-                ));
-            }
-        }
-        return emit(rows);
+        return aob(&g, len, a.aob_filter.as_deref(), &a.aob_format);
     }
     let name = |addr: u64| match g.method_at(addr) {
         Some((m, 0)) => format!(
-            "0x{:x}  {}  {}{}",
+            "0x{:x}  {}  {}{}{}",
             m.addr,
             m.image,
             m.name,
-            if m.thumb { "  [thumb]" } else { "" }
+            if m.thumb { "  [thumb]" } else { "" },
+            if g.method_empty(m) { "  [empty]" } else { "" }
         ),
         Some((m, n)) => format!(
-            "0x{:x}  {}  {}{}  (+{n} share this code)",
+            "0x{:x}  {}  {}{}{}  (+{n} share this code)",
             m.addr,
             m.image,
             m.name,
-            if m.thumb { "  [thumb]" } else { "" }
+            if m.thumb { "  [thumb]" } else { "" },
+            if g.method_empty(m) { "  [empty]" } else { "" }
         ),
         None => format!("0x{addr:x}  ?"),
     };
@@ -110,16 +97,17 @@ fn run(a: &Il2cppArgs, g: crate::il2cpp::Game) -> Result<(), String> {
         let mut rows = Vec::new();
         for m in g.methods.iter().filter(|m| m.name.contains(f)) {
             let head = format!(
-                "{}  {}  0x{:x}{}",
+                "{}  {}  0x{:x}{}{}",
                 m.image,
                 m.name,
                 m.addr,
-                if m.thumb { "  [thumb]" } else { "" }
+                if m.thumb { "  [thumb]" } else { "" },
+                if g.method_empty(m) { "  [empty]" } else { "" }
             );
             let (lits, calls) = g.scan(m.addr, g.end_of(m.addr), m.thumb);
             rows.push((
                 head.clone(),
-                json!({"image": m.image, "method": m.name, "addr": format!("0x{:x}", m.addr), "thumb": m.thumb}),
+                json!({"image": m.image, "method": m.name, "addr": format!("0x{:x}", m.addr), "thumb": m.thumb, "empty": g.method_empty(m)}),
             ));
             for (pc, k) in lits {
                 let line = format!("  0x{pc:x}  string  {}", session::json_str(&g.literals[k]));
@@ -146,19 +134,29 @@ fn run(a: &Il2cppArgs, g: crate::il2cpp::Game) -> Result<(), String> {
         g.methods
             .iter()
             .map(|m| {
+                // methods that share this body (identical code folding)
+                let shared = g.methods.iter().filter(|x| x.addr == m.addr).count() - 1;
                 (
                     format!(
-                        "0x{:x}  {}  {}{}",
+                        "0x{:x}  {}  {}{}{}{}",
                         m.addr,
                         m.image,
                         m.name,
-                        if m.thumb { "  [thumb]" } else { "" }
+                        if m.thumb { "  [thumb]" } else { "" },
+                        if g.method_empty(m) { "  [empty]" } else { "" },
+                        if shared > 0 {
+                            format!("  (+{shared} share this code)")
+                        } else {
+                            String::new()
+                        },
                     ),
                     json!({
                         "addr": format!("0x{:x}", m.addr),
                         "image": m.image,
                         "method": m.name,
                         "thumb": m.thumb,
+                        "empty": g.method_empty(m),
+                        "shared_bodies": shared,
                     }),
                 )
             })
@@ -396,4 +394,57 @@ fn search(g: &crate::il2cpp::Game, field: Option<&str>, type_: Option<&str>) -> 
         }
     }
     emit(rows)
+}
+
+/// The --aob export: masked scan signatures per method, filterable by class / method /
+/// namespace text, deduplicated (methods sharing one code body share a signature) and
+/// marked `[thumb]` / `[empty]`. `format` picks text (the default), json, csv, a C header
+/// table (bytes + mask pairs) or a C# table.
+fn aob(
+    g: &crate::il2cpp::Game,
+    len: usize,
+    filter: Option<&str>,
+    format: &str,
+) -> Result<(), String> {
+    let sigs = g.aob_sigs(len, filter);
+    match format {
+        "text" => emit(
+            sigs.iter()
+                .map(|r| {
+                    (
+                        g.aob_line(r),
+                        json!({
+                            "addr": format!("0x{:x}", r.addr),
+                            "image": r.image,
+                            "method": r.methods[0],
+                            "methods": r.methods,
+                            "thumb": r.thumb,
+                            "empty": r.empty,
+                            "aob": r.pattern,
+                        }),
+                    )
+                })
+                .collect(),
+        ),
+        "json" => {
+            let doc = json!(sigs
+                .iter()
+                .map(|r| json!({
+                    "addr": format!("0x{:x}", r.addr),
+                    "image": r.image,
+                    "methods": r.methods,
+                    "thumb": r.thumb,
+                    "empty": r.empty,
+                    "aob": r.pattern,
+                }))
+                .collect::<Vec<_>>());
+            cli::emit(&format!("{doc}\n"))
+        }
+        "csv" => cli::emit(&g.aob_csv(&sigs)),
+        "cpp" => cli::emit(&g.aob_cpp(&sigs)),
+        "cs" => cli::emit(&g.aob_cs(&sigs)),
+        f => Err(format!(
+            "unknown --aob-format {f:?}: text, json, csv, cpp or cs"
+        )),
+    }
 }

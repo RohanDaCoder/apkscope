@@ -1078,3 +1078,62 @@ fn dump_json_diagnostics_are_explicit() {
     );
     assert!(g.sections.iter().any(|s| s.name == "typedefs"));
 }
+
+#[test]
+fn aob_formats_filter_and_dedup() {
+    // one method whose first bytes are a Thumb `bx lr`: an empty body
+    let code = [0x70u8, 0x47, 0x00, 0xbf, 0x70, 0x47, 0x00, 0xbf];
+    let g = game_with_code(false, true, &code);
+    assert_eq!(g.methods.len(), 1);
+    assert!(g.method_empty(&g.methods[0]));
+    // the filter: the method's full name contains Player
+    assert!(g.aob_sigs(4, Some("player")).len() == 1);
+    assert!(g.aob_sigs(4, Some("NoSuchClass")).is_empty());
+    // text marks empty + thumb
+    let sigs = g.aob_sigs(4, None);
+    let text = g.aob_line(&sigs[0]);
+    assert!(text.contains("[thumb]"), "{text}");
+    assert!(text.contains("[empty]"), "{text}");
+    assert!(text.contains("70 47"), "{text}");
+    // csv: one row, mode thumb, empty true
+    let csv = g.aob_csv(&sigs);
+    assert!(csv.starts_with("addr,mode,methods,image,empty,aob"));
+    assert!(csv.contains("thumb,Game.Player::get_health,\"Assembly-CSharp.dll\",true"), "{csv}");
+    // the C header: a mask with 0xFF for the bx lr bytes
+    let cpp = g.aob_cpp(&sigs);
+    assert!(cpp.contains("aob_sig_t AOB[]"), "{cpp}");
+    assert!(cpp.contains("sig_Game_Player__get_health[] = {0x70,0x47,0x00,0xBF}"), "{cpp}");
+    assert!(cpp.contains("mask_Game_Player__get_health[] = {0xFF,0xFF,0xFF,0xFF}"), "{cpp}");
+    // the C# table
+    let cs = g.aob_cs(&sigs);
+    assert!(cs.contains("GAME_PLAYER__GET_HEALTH_Name"), "{cs}");
+    assert!(cs.contains("new byte[] {0x70,0x47,0x00,0xBF}"), "{cs}");
+    assert!(cs.contains("new bool[] {true,true,true,true}"), "{cs}");
+    // dedup: two methods at the same address fold into one row
+    let mut so = arm32_dump_pre38();
+    // both method table entries and the flat array point at 0x1000
+    so[0x214..0x218].copy_from_slice(&0x1001u32.to_le_bytes());
+    so[0x1d4..0x1d8].copy_from_slice(&0x1001u32.to_le_bytes());
+    let g2 = Game::new(&build_meta_pre38(24, 2), so, None, false).unwrap();
+    assert_eq!(g2.methods.len(), 2);
+    assert!(g2.methods.iter().all(|m| m.addr == 0x1000));
+    let sigs2 = g2.aob_sigs(4, None);
+    assert_eq!(sigs2.len(), 1, "identical bodies share one signature");
+    assert_eq!(sigs2[0].methods.len(), 2);
+}
+
+#[test]
+fn method_empty_marks_immediate_returns() {
+    // arm64 `ret` first
+    let g = game_with_code(true, false, &0xd65f03c0u32.to_le_bytes());
+    assert!(g.method_empty(&g.methods[0]));
+    // arm64 real code: not empty
+    let g = game_with_code(true, false, &0xf9400021u32.to_le_bytes());
+    assert!(!g.method_empty(&g.methods[0]));
+    // ARM mode `bx lr`
+    let g = game_with_code(false, false, &0xe12fff1eu32.to_le_bytes());
+    assert!(g.method_empty(&g.methods[0]));
+    // all zeros
+    let g = game_with_code(false, false, &[0u8; 8]);
+    assert!(g.method_empty(&g.methods[0]));
+}
