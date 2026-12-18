@@ -1266,3 +1266,38 @@ fn device_abi_is_a_known_abi_or_none() {
         ),
     }
 }
+
+#[test]
+fn obfuscated_members_are_flagged_by_shape() {
+    // the rename pattern itself
+    assert!(renamed_name("a"));
+    assert!(renamed_name("b7"));
+    assert!(renamed_name("cc12"));
+    assert!(renamed_name("Z9"));
+    assert!(renamed_name("xy"));
+    assert!(!renamed_name("health"));
+    assert!(!renamed_name("m_CachedPtr"));
+    assert!(!renamed_name("aVeryLongName"));
+    // a normal class stays unflagged
+    let fields = |names: &[&str]| {
+        names
+            .iter()
+            .map(|n| FieldDef {
+                name: (*n).into(),
+                type_name: "int".into(),
+                offset: Some(4),
+                token: 1,
+                static_: false,
+                const_: false,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(obfuscation_reason("Game.Player", &fields(&["health", "position", "speed", "hp", "isAlive"])).is_none());
+    // a renamed class: five short machine-style names out of six
+    let reason =
+        obfuscation_reason("a.b", &fields(&["a", "b7", "c12", "Z9", "e", "health"])).unwrap();
+    assert!(reason.contains("5 of 6"), "{reason}");
+    assert!(reason.contains("game-logic"));
+    // too few fields: never flagged (Vector3's x/y/z is fine)
+    assert!(obfuscation_reason("UnityEngine.Vector3", &fields(&["x", "y", "z"])).is_none());
+}

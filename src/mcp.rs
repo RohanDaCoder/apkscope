@@ -103,8 +103,8 @@ fn tools() -> Value {
          "inputSchema": {"type": "object", "required": ["apk_path", "class"], "properties": {"apk_path": apk, "class": {"type": "string"}, "method": {"type": "string", "description": "omit for all methods"}, "live": {"type": "boolean", "description": "event body for live sessions instead of a console.log script"}}}},
         {"name": "dump_app", "description": "Run the app under Frida and save the DEX files it unpacks at runtime and the scripts it decrypts (packed / protected apps). Needs frida-tools here and frida-server on the device.",
          "inputSchema": {"type": "object", "required": ["apk_path", "out_dir"], "properties": {"apk_path": {"type": "string", "description": "APK path or the app's package name"}, "out_dir": {"type": "string"}, "attach": {"type": "boolean", "description": "attach to the running app instead of spawning it"}, "device": {"type": "string", "description": "frida device id"}, "wait": {"type": "integer", "description": "seconds to collect DEX files (default 15)"}, "scripts_for": {"type": "integer", "description": "seconds to collect scripts (default 15)"}}}},
-        {"name": "il2cpp", "description": "Unity IL2CPP games: C# methods with their native addresses, which method uses a string, the strings and calls inside one method, a dump.cs-style class dump (fields, types, offsets), field search, the string-literal table and AOB scan signatures. Reads arm64 and armv7 (armeabi-v7a), metadata v24.0-v31 and v38+; so/metadata take raw or dumped files instead of an APK.",
-         "inputSchema": {"type": "object", "required": ["apk_path"], "properties": page(json!({"apk_path": apk, "extra_paths": {"type": "array", "items": {"type": "string"}, "description": "more APK / split files of the same game"}, "so": {"type": "string", "description": "raw libil2cpp.so or a memory dump of one (instead of the APK)"}, "metadata": {"type": "string", "description": "raw global-metadata.dat (with so)"}, "abi": {"type": "string", "description": "this ABI's split (default: arm64-v8a, else armeabi-v7a)"}, "uses": {"type": "string", "description": "methods that use this string"}, "method": {"type": "string", "description": "strings and calls inside this method"}, "dump": {"type": "boolean", "description": "classes with field names, types and offsets"}, "field": {"type": "string", "description": "find fields and classes by name"}, "type": {"type": "string", "description": "find fields by type name"}, "literals": {"type": "boolean", "description": "the string-literal table"}, "aob": {"type": "boolean", "description": "a masked scan signature per method"}}))}},
+        {"name": "il2cpp", "description": "Unity IL2CPP games: C# methods with their native addresses, which method uses a string, the strings and calls inside one method, a dump.cs-style class dump (fields, types, offsets, statics, obfuscation flags), field search, the string-literal table, AOB scan signatures (filterable, text/json/csv/cpp/cs) and a version diff of two dumps. Reads arm64 and armv7 (armeabi-v7a), metadata v24.0-v31 and v38+; so/metadata take raw, dumped or fragmented files (a directory of capture ranges) instead of an APK; results are cached.",
+         "inputSchema": {"type": "object", "properties": page(json!({"apk_path": apk, "extra_paths": {"type": "array", "items": {"type": "string"}, "description": "more APK / split files of the same game"}, "so": {"type": "string", "description": "raw libil2cpp.so or a memory dump of one (instead of the APK)"}, "metadata": {"type": "string", "description": "raw global-metadata.dat (with so)"}, "abi": {"type": "string", "description": "this ABI's split (default: arm64-v8a, else armeabi-v7a)"}, "uses": {"type": "string", "description": "methods that use this string"}, "method": {"type": "string", "description": "strings and calls inside this method"}, "dump": {"type": "boolean", "description": "classes with field names, types and offsets"}, "field": {"type": "string", "description": "find fields and classes by name"}, "type": {"type": "string", "description": "find fields by type name"}, "literals": {"type": "boolean", "description": "the string-literal table"}, "aob": {"type": "boolean", "description": "a masked scan signature per method"}, "aob_filter": {"type": "string", "description": "with aob: only methods containing this text"}, "aob_format": {"type": "string", "enum": ["text", "json", "csv", "cpp", "cs"], "description": "with aob: the export format"}, "diff": {"type": "array", "items": {"type": "string"}, "description": "two --dump --json outputs (or APKs): what moved between game versions"}, "rebuild_so": {"type": "string", "description": "with so: write the image as a loadable ELF"}, "no_cache": {"type": "boolean", "description": "re-parse instead of serving the cached dump"}}))}},
         {"name": "flutter", "description": "Flutter apps: Dart snapshot version, native libs and the recovered Dart library tree; api lists hosts, routes and model fields; strings dumps libapp.so strings.",
          "inputSchema": {"type": "object", "required": ["apk_path"], "properties": page(json!({"apk_path": apk, "abi": {"type": "string", "description": "e.g. arm64-v8a"}, "api": {"type": "boolean"}, "strings": {"type": "boolean"}}))}},
         {"name": "rename", "description": "Rename a class or member everywhere apkscope shows it (decompiler, xrefs, GUI, export). Saved in <apk>.apkscope.json next to the APK. An empty new_name removes the rename.",
@@ -313,7 +313,12 @@ fn call(
     name: &str,
     a: &Value,
 ) -> Result<(String, bool), String> {
-    let apk = s(a, "apk_path").ok_or("apk_path is required")?;
+    // the il2cpp diff works without an APK (two dump JSONs instead)
+    let apk = if name == "il2cpp" && a.get("diff").is_some() {
+        s(a, "apk_path").unwrap_or_default()
+    } else {
+        s(a, "apk_path").ok_or("apk_path is required")?
+    };
     let mut args: Vec<String> = Vec::new();
     let push_opt = |args: &mut Vec<String>, flag: &str, v: Option<String>| {
         if let Some(v) = v {
@@ -580,6 +585,8 @@ fn call(
                     "--metadata".into(),
                     meta,
                 ]);
+            } else if a.get("diff").is_some() {
+                args.extend(["il2cpp".into()]);
             } else {
                 args.extend(["il2cpp".into(), apk]);
                 if let Some(Value::Array(v)) = a.get("extra_paths") {
@@ -591,10 +598,19 @@ fn call(
             push_opt(&mut args, "--method", s(a, "method"));
             push_opt(&mut args, "--field", s(a, "field"));
             push_opt(&mut args, "--type", s(a, "type"));
-            for k in ["dump", "literals", "aob"] {
+            push_opt(&mut args, "--aob-filter", s(a, "aob_filter"));
+            push_opt(&mut args, "--aob-format", s(a, "aob_format"));
+            push_opt(&mut args, "--rebuild-so", s(a, "rebuild_so"));
+            for k in ["dump", "literals", "aob", "no_cache"] {
                 if b(a, k) {
                     args.push(format!("--{k}"))
                 }
+            }
+            if let Some(Value::Array(v)) = a.get("diff")
+                && v.len() == 2
+                && let (Some(x), Some(y)) = (v[0].as_str(), v[1].as_str())
+            {
+                args.extend(["--diff".into(), x.into(), y.into()]);
             }
             paging(&mut args);
             run_cli(&args)

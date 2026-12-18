@@ -262,57 +262,9 @@ fn emit(rows: Vec<(String, serde_json::Value)>) -> Result<(), String> {
 fn dump(g: &crate::il2cpp::Game) -> Result<(), String> {
     let (unity, est) = g.unity.clone().unwrap_or(("?".into(), false));
     if cli::out_opts().json {
-        let doc = json!({
-            "metadata_version": g.meta_ver,
-            "metadata_version_detail": g.meta_detail,
-            "unity": unity,
-            "unity_estimated": est,
-            "arch": g.arch.name(),
-            "abi": g.abi,
-            "flat_dump": g.flat,
-            "protected": g.protected,
-            "failures": g.failures,
-            "salvage": g.salvage,
-            "sections": g.sections.iter().map(|x| json!({
-                "name": x.name,
-                "offset": x.offset,
-                "size": x.size,
-                "count": x.count,
-                "state": if x.clamped { "clamped" } else { "ok" },
-            })).collect::<Vec<_>>(),
-            "thumb_note": "arm32 method addresses have the Thumb bit cleared (arm64: null)",
-            "registrations": {
-                "metadata": g.regs.as_ref().map(|r| format!("0x{:x}", r.addr)),
-                "code_gen_modules": g
-                    .regs
-                    .as_ref()
-                    .filter(|r| r.code_gen_modules != 0)
-                    .map(|r| format!("0x{:x}", r.code_gen_modules)),
-                "types": g.types_table().map(|a| format!("0x{:x}", a)),
-            },
-            "classes": g.classes.iter().map(|c| {
-                json!({
-                    "image": c.image,
-                    "name": c.name,
-                    "type_def_index": c.index,
-                    "token": c.token,
-                    "valuetype": c.valuetype,
-                    "enum_type": c.enum_type,
-                    "parent": c.parent,
-                    "size": c.size,
-                    "size_computed": c.size_computed,
-                    "offsets": c.offsets,
-                    "fields": c.fields.iter().map(|f| json!({
-                        "name": f.name,
-                        "type": f.type_name,
-                        "offset": f.offset,
-                        "token": f.token,
-                        "static": f.static_,
-                        "const": f.const_,
-                    })).collect::<Vec<_>>(),
-                })
-            }).collect::<Vec<_>>(),
-        });
+        // one self-contained document: schema, diagnostics, classes, methods, literals
+        // (this exact shape is the cache and the diff input — docs/il2cpp-dump-schema.md)
+        let doc = g.dump_doc();
         return cli::emit(&format!("{doc}\n"));
     }
     let mut out = vec![format!(
@@ -388,15 +340,22 @@ fn dump(g: &crate::il2cpp::Game) -> Result<(), String> {
             })
             .unwrap_or_default();
         out.push(format!(
-            "public {kind} {}{base}  // TypeDefIndex: {}{size}{}",
+            "public {kind} {}{base}  // TypeDefIndex: {}{size}{}{}",
             c.name,
             c.index,
             if c.offsets == "computed" {
                 " (offsets computed)"
             } else {
                 ""
-            }
+            },
+            c.obfuscated
+                .as_ref()
+                .map(|_| " (names look obfuscated)")
+                .unwrap_or(""),
         ));
+        if let Some(reason) = &c.obfuscated {
+            out.push(format!("    // {reason}"));
+        }
         out.push("{".into());
         if !c.fields.is_empty() {
             out.push("    // Fields".into());

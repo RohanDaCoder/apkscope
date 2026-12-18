@@ -228,7 +228,8 @@ Examples:
   apkscope il2cpp --so <dump-dir> --metadata global-metadata.dat --rebuild-so rebuilt.so
                                                       Frida ranges load as one image and rebuild as an ELF
   apkscope il2cpp game.apk --dump --json -o v1.json   save the dump (cached for next time)
-  apkscope il2cpp --diff v1.json v2.json             what moved between two game versions";
+  apkscope il2cpp --diff v1.json v2.json             what moved between two game versions
+  apkscope il2cpp game.apk --field health --no-cache   field search, parsing fresh (skips the cache)";
 
 pub const FLUTTER: &str = "\
 Examples:

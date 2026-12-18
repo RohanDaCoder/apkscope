@@ -544,7 +544,8 @@ Nothing is signed unless you call `sign`. Fallible functions return `apkscope_co
   to the file and the repairs are listed (salvage notes, per-section state) in --dump --json,
   which also fills registrations (addresses), failures and protected explicitly.
   The Unity version falls back to an estimate from the metadata version when the .so string is
-  stripped. Splits are found across the whole bundle — base, config and density splits,
+  stripped. The dump JSON's contract is documented in `docs/il2cpp-dump-schema.md`
+  (versioned, additive). Splits are found across the whole bundle — base, config and density splits,
   asset packs and `.obb` expansions, nested zips up to three levels deep — without an
   `--abi` hint, and `--abi` defaults to the connected device's ABI (adb
   `ro.product.cpu.abi`) when one is attached, else arm64. `--diff OLD NEW` compares two
@@ -559,8 +560,10 @@ Nothing is signed unless you call `sign`. Fallible functions return `apkscope_co
   when the registration is missing, the types table is located by its own scan (validated by the
   typedefs' byval indices) and offsets/sizes are computed from field order, type sizes, alignment
   and inheritance, marked `computed` in text and JSON; fields are flagged `static`/`const` from
-  the type attrs, and without any types table they read as `type#N`/null. Generic instantiations
-  print with up to four type arguments.
+  the type attrs, and without any types table they read as `type#N`/null, and classes whose member names look machine-renamed
+  (the `a`, `b7`, `Z9` shapes, at least five fields and 60% of them) are flagged — in a
+  renamed game those are the game-logic classes, since Unity/BCL classes keep their
+  names. Generic instantiations print with up to four type arguments.
 - The `http` Frida preset hooks OkHttp 3/4 by its public class names and the platform's
   HttpURLConnection; an OkHttp renamed by R8, Cronet or a native HTTP stack are not seen (the
   preset logs what it hooked). It is checked for syntax, not yet on a device. `frida-server` names

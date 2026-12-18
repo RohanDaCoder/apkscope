@@ -64,6 +64,10 @@ pub struct ClassDef {
     /// "binary" (the metadata registration's field-offset tables), "computed" (field
     /// order, type sizes, alignment, inheritance — an estimate, marked as such) or "" (none)
     pub offsets: &'static str,
+    /// Some(reason) when the member names look machine-renamed (the rename obfuscators
+    /// use): in a renamed game the flagged classes are the game's own logic — Unity and
+    /// BCL classes keep their real names. A lead, not a verdict.
+    pub obfuscated: Option<String>,
     pub fields: Vec<FieldDef>,
 }
 
@@ -1623,6 +1627,7 @@ impl Game {
                 "size": c.size,
                 "size_computed": c.size_computed,
                 "offsets": c.offsets,
+                "obfuscated": c.obfuscated,
                 "fields": c.fields.iter().map(|f| json!({
                     "name": f.name,
                     "type": f.type_name,
@@ -1691,6 +1696,7 @@ impl Game {
                     Some("computed") => "computed",
                     _ => "",
                 },
+                obfuscated: str(c, "obfuscated"),
                 fields: c["fields"]
                     .as_array()
                     .map(|a| {
@@ -2913,6 +2919,51 @@ fn primitive_size(bits: u32, p: i64) -> (i64, i64) {
     }
 }
 
+/// Does a field name look machine-renamed? The rename obfuscators emit one- to
+/// two-letter names with optional digits ("a", "b7", "cc12", "Z9"). Legit short names
+/// exist (x, y, hp, id), so the class-level verdict needs a majority — see
+/// `obfuscation_reason`.
+fn renamed_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    if name.is_empty() || name.len() > 5 {
+        return false;
+    }
+    let letters = |a: usize, e: usize| b[a..e].iter().all(|c| c.is_ascii_alphabetic());
+    let digits = |a: usize, e: usize| b[a..e].iter().all(|c| c.is_ascii_digit());
+    b.len() <= 2 && letters(0, b.len()) // a, b, xy, hp
+        || (2..=5).contains(&b.len())
+            && b[0].is_ascii_lowercase()
+            && (1..=3).any(|l| letters(0, l) && (l == b.len() || digits(l, b.len()))) // a7, cc12, abc9
+        || b.len() >= 2 && b[0].is_ascii_uppercase() && digits(1, b.len()) // Z9
+}
+
+/// Why a class's member names look machine-renamed: at least five fields and at least
+/// 60% of them matching the short-name pattern. In a game whose classes were renamed,
+/// the flagged ones are the game's own gameplay/logic — the framework classes keep
+/// their names and their usual field shapes.
+fn obfuscation_reason(name: &str, fields: &[FieldDef]) -> Option<String> {
+    if fields.len() < 5 {
+        return None;
+    }
+    let hits = fields
+        .iter()
+        .filter(|f| renamed_name(&f.name))
+        .count();
+    let ratio = hits as f64 / fields.len() as f64;
+    (hits >= 5 && ratio >= 0.6).then(|| {
+        format!(
+            "{hits} of {} member names match the machine-rename pattern (like 'a', 'b7', 'Z9'):              likely a game-logic class behind a renamer",
+            fields.len()
+        )
+    })
+    // a class named Game.Player with normal field names stays unflagged
+    .map(|r| if name.len() > 2 && renamed_name(name.rsplit('.').next().unwrap_or(name)) {
+        format!("{r}; the class name itself looks renamed too")
+    } else {
+        r
+    })
+}
+
 /// Classes for the dump: field names, resolved types and offsets. The types table (the
 /// registration's, or its own scan when the registration was not found) names types and
 /// carries the field attrs; offsets come from the binary's field-offset tables when
@@ -3032,7 +3083,7 @@ fn dump_classes(g: &Game, meta: &Meta) -> Vec<ClassDef> {
                 .iter()
                 .find(|(_, first, count)| (*first..*first + *count).contains(&t))
                 .map_or_else(String::new, |(n, _, _)| n.clone()),
-            name: class,
+            name: class.clone(),
             index: t as u32,
             token: u(md, o + lay.td_token, 4) as u32,
             valuetype: bitfield & 1 == 1,
@@ -3055,6 +3106,7 @@ fn dump_classes(g: &Game, meta: &Meta) -> Vec<ClassDef> {
             } else {
                 ""
             },
+            obfuscated: obfuscation_reason(class.as_str(), &fields),
             fields,
         });
     }

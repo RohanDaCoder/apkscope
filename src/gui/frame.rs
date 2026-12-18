@@ -146,9 +146,25 @@ impl eframe::App for App {
                             ui.close_menu();
                             self.cli_report("IL2CPP", vec!["il2cpp".into(), path.clone()]);
                         }
-                        if ui.button("Unity IL2CPP dump").on_hover_text("Unity games: classes with field names, types and offsets (dump.cs style), found by signature even in stripped binaries").clicked() {
+                        if ui.button("Unity IL2CPP dump").on_hover_text("Unity games: classes with field names, types, offsets, statics and computed fallbacks (dump.cs style), found by signature even in stripped binaries").clicked() {
                             ui.close_menu();
                             self.cli_report("IL2CPP dump", vec!["il2cpp".into(), path.clone(), "--dump".into()]);
+                        }
+                        if ui.button("Unity IL2CPP diff…").on_hover_text("Compare two versions of a Unity game: classes, fields, offsets and method addresses that moved (two --dump --json outputs)").clicked() {
+                            ui.close_menu();
+                            if let Some(old) = rfd::FileDialog::new().add_filter("Dump JSON", &["json"]).pick_file()
+                                && let Some(new) = rfd::FileDialog::new().add_filter("Dump JSON", &["json"]).pick_file()
+                            {
+                                self.cli_report(
+                                    "IL2CPP diff",
+                                    vec![
+                                        "il2cpp".into(),
+                                        "--diff".into(),
+                                        old.into(),
+                                        new.into(),
+                                    ],
+                                );
+                            }
                         }
                         if ui.button("Flutter").on_hover_text("Flutter apps: Dart version, libraries, hosts, routes and model fields").clicked() {
                             ui.close_menu();
