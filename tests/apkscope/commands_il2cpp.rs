@@ -49,9 +49,15 @@ fn diff_reports_moves_renames_and_relocations() {
     assert!(text.contains("- Game.Old"), "{text}");
     assert!(text.contains("+ Game.Player#mana"), "{text}");
     assert!(text.contains("~ Game.Player#health: int -> long"), "{text}");
-    assert!(text.contains("~ Game.Player#health: offset 0x18 -> 0x20"), "{text}");
+    assert!(
+        text.contains("~ Game.Player#health: offset 0x18 -> 0x20"),
+        "{text}"
+    );
     assert!(text.contains("+ Game.New::start"), "{text}");
-    assert!(text.contains("~ Game.Player::get_health: 0x1000 -> 0x1040"), "{text}");
+    assert!(
+        text.contains("~ Game.Player::get_health: 0x1000 -> 0x1040"),
+        "{text}"
+    );
     assert!(text.contains("~ Game.Player: size 32 -> 36"), "{text}");
     assert_eq!(j["classes"]["added"].as_array().unwrap().len(), 1);
     assert_eq!(j["moved_offsets"].as_array().unwrap().len(), 1);
@@ -98,7 +104,11 @@ fn cached_dump_rehydrates() {
     assert_eq!(back.methods.len(), 2);
     assert_eq!(back.methods[0].name, "Game.Player::get_health");
     assert_eq!(back.methods[0].addr, 0x1000);
-    let player = back.classes.iter().find(|c| c.name == "Game.Player").unwrap();
+    let player = back
+        .classes
+        .iter()
+        .find(|c| c.name == "Game.Player")
+        .unwrap();
     assert_eq!(player.size, Some(32));
     assert_eq!(player.fields[0].name, "health");
     assert_eq!(player.fields[0].offset, Some(24));

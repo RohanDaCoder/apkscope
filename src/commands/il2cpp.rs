@@ -18,9 +18,7 @@ pub fn il2cpp(a: &Il2cppArgs) -> Result<(), String> {
                 // --so takes a file, a directory of START-LENGTH.bin fragments or a
                 // .json manifest — the latter two are merged into one image (addresses
                 // become offsets from the lowest captured base)
-                let is_dir = std::fs::metadata(s)
-                    .map(|m| m.is_dir())
-                    .unwrap_or(false);
+                let is_dir = std::fs::metadata(s).map(|m| m.is_dir()).unwrap_or(false);
                 let segs = if is_dir || s.ends_with(".json") {
                     let (base_low, segs) = crate::il2cpp::load_segments(s)?;
                     let img = crate::il2cpp::merge_segments(base_low, &segs)?;
@@ -460,17 +458,18 @@ fn aob(
                 .collect(),
         ),
         "json" => {
-            let doc = json!(sigs
-                .iter()
-                .map(|r| json!({
-                    "addr": format!("0x{:x}", r.addr),
-                    "image": r.image,
-                    "methods": r.methods,
-                    "thumb": r.thumb,
-                    "empty": r.empty,
-                    "aob": r.pattern,
-                }))
-                .collect::<Vec<_>>());
+            let doc = json!(
+                sigs.iter()
+                    .map(|r| json!({
+                        "addr": format!("0x{:x}", r.addr),
+                        "image": r.image,
+                        "methods": r.methods,
+                        "thumb": r.thumb,
+                        "empty": r.empty,
+                        "aob": r.pattern,
+                    }))
+                    .collect::<Vec<_>>()
+            );
             cli::emit(&format!("{doc}\n"))
         }
         "csv" => cli::emit(&g.aob_csv(&sigs)),
@@ -513,7 +512,11 @@ fn diff_docs(old: &serde_json::Value, new: &serde_json::Value) -> (Vec<String>, 
     fn classes(v: &serde_json::Value) -> std::collections::BTreeMap<String, &serde_json::Value> {
         v["classes"]
             .as_array()
-            .map(|a| a.iter().map(|c| (c["name"].as_str().unwrap_or("").to_string(), c)).collect())
+            .map(|a| {
+                a.iter()
+                    .map(|c| (c["name"].as_str().unwrap_or("").to_string(), c))
+                    .collect()
+            })
             .unwrap_or_default()
     }
     let methods = |v: &serde_json::Value| -> std::collections::BTreeMap<String, String> {
@@ -567,8 +570,16 @@ fn diff_docs(old: &serde_json::Value, new: &serde_json::Value) -> (Vec<String>, 
         };
         let new_c = &nc[name.as_str()];
         let (of_, nf) = (fields(c), fields(new_c));
-        f_added.extend(nf.iter().filter(|(k, _)| !of_.contains_key(*k)).map(|(k, _)| format!("{name}#{k}")));
-        f_gone.extend(of_.iter().filter(|(k, _)| !nf.contains_key(*k)).map(|(k, _)| format!("{name}#{k}")));
+        f_added.extend(
+            nf.iter()
+                .filter(|(k, _)| !of_.contains_key(*k))
+                .map(|(k, _)| format!("{name}#{k}")),
+        );
+        f_gone.extend(
+            of_.iter()
+                .filter(|(k, _)| !nf.contains_key(*k))
+                .map(|(k, _)| format!("{name}#{k}")),
+        );
         for (k, (ty, off)) in nf.iter() {
             if let Some((oty, ooff)) = of_.get(k) {
                 if ty != oty {
@@ -577,8 +588,12 @@ fn diff_docs(old: &serde_json::Value, new: &serde_json::Value) -> (Vec<String>, 
                 if off != ooff {
                     moved.push(format!(
                         "~ {name}#{k}: offset {} -> {}",
-                        ooff.as_i64().map(|v| format!("{v:#x}")).unwrap_or_else(|| ooff.to_string()),
-                        off.as_i64().map(|v| format!("{v:#x}")).unwrap_or_else(|| off.to_string())
+                        ooff.as_i64()
+                            .map(|v| format!("{v:#x}"))
+                            .unwrap_or_else(|| ooff.to_string()),
+                        off.as_i64()
+                            .map(|v| format!("{v:#x}"))
+                            .unwrap_or_else(|| off.to_string())
                     ));
                 }
             }
@@ -600,7 +615,8 @@ fn diff_docs(old: &serde_json::Value, new: &serde_json::Value) -> (Vec<String>, 
         if c["size"] != nc[name.as_str()]["size"] {
             sizes.push(format!(
                 "~ {name}: size {} -> {}",
-                c["size"], nc[name.as_str()]["size"]
+                c["size"],
+                nc[name.as_str()]["size"]
             ));
         }
     }

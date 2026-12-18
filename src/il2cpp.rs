@@ -171,7 +171,11 @@ struct Types {
 pub fn device_abi(device: Option<&str>) -> Option<String> {
     let out = crate::install::adb(device, &["shell", "getprop", "ro.product.cpu.abi"]).ok()?;
     let abi = out.trim();
-    (abi == "arm64-v8a" || abi == "armeabi-v7a" || abi == "armeabi" || abi == "x86_64" || abi == "x86")
+    (abi == "arm64-v8a"
+        || abi == "armeabi-v7a"
+        || abi == "armeabi"
+        || abi == "x86_64"
+        || abi == "x86")
         .then(|| abi.to_string())
 }
 
@@ -223,13 +227,20 @@ pub struct Segment {
 /// signature scans.
 pub fn dump_cache_path(meta: &[u8], so: &[u8], abi: Option<&str>) -> std::path::PathBuf {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for part in [meta, so, abi.unwrap_or("").as_bytes(), env!("CARGO_PKG_VERSION").as_bytes()] {
+    for part in [
+        meta,
+        so,
+        abi.unwrap_or("").as_bytes(),
+        env!("CARGO_PKG_VERSION").as_bytes(),
+    ] {
         for &b in part {
             h ^= b as u64;
             h = h.wrapping_mul(0x100_0000_01b3);
         }
     }
-    crate::cache::root().join("il2cpp").join(format!("{h:016x}.json"))
+    crate::cache::root()
+        .join("il2cpp")
+        .join(format!("{h:016x}.json"))
 }
 
 /// Serve a --dump from the cache when the pair was parsed before: same metadata + lib
@@ -269,17 +280,19 @@ pub fn load_segments(path: &str) -> Result<(u64, Vec<Segment>), String> {
     let read_json = |p: &str| -> Result<Vec<Segment>, String> {
         let text = std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
         // {"base": "0x1000", "size": 4096, "file": "x.bin"} — objects in an array or one
-        let parsed = serde_json::from_str::<serde_json::Value>(&text)
-            .map_err(|e| format!("{p}: {e}"))?;
-        let entries: Vec<serde_json::Value> = parsed
-            .as_array()
-            .cloned()
-            .unwrap_or_else(|| vec![parsed]);
+        let parsed =
+            serde_json::from_str::<serde_json::Value>(&text).map_err(|e| format!("{p}: {e}"))?;
+        let entries: Vec<serde_json::Value> =
+            parsed.as_array().cloned().unwrap_or_else(|| vec![parsed]);
         let mut out = Vec::new();
         for e in entries {
             let base = e
                 .get("base")
-                .and_then(|v| v.as_str().and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()).or_else(|| v.as_u64()))
+                .and_then(|v| {
+                    v.as_str()
+                        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                        .or_else(|| v.as_u64())
+                })
                 .ok_or_else(|| format!("{p}: an entry has no base"))?;
             let file = e
                 .get("file")
@@ -314,7 +327,9 @@ pub fn load_segments(path: &str) -> Result<(u64, Vec<Segment>), String> {
             .collect();
         entries.sort();
         for p in entries {
-            let name = p.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
+            let name = p
+                .file_name()
+                .map_or_default(|n| n.to_string_lossy().into_owned());
             if name.ends_with(".json") {
                 continue; // the manifest: covered by --so pointing at it directly
             }
@@ -327,7 +342,7 @@ pub fn load_segments(path: &str) -> Result<(u64, Vec<Segment>), String> {
                     _ => {
                         return Err(format!(
                             "{name}: fragment names are START-LENGTH hex (e.g. 7a1b2c3d000-7a1b2c5f000.bin)"
-                        ))
+                        ));
                     }
                 },
                 None => match parse_hex(stem) {
@@ -335,7 +350,7 @@ pub fn load_segments(path: &str) -> Result<(u64, Vec<Segment>), String> {
                     None => {
                         return Err(format!(
                             "{name}: fragment names are START-LENGTH hex (e.g. 7a1b2c3d000-7a1b2c5f000.bin)"
-                        ))
+                        ));
                     }
                 },
             };
@@ -347,7 +362,9 @@ pub fn load_segments(path: &str) -> Result<(u64, Vec<Segment>), String> {
             });
         }
         if segs.is_empty() {
-            return Err(format!("{path}: no fragment files (START-LENGTH.bin) found"));
+            return Err(format!(
+                "{path}: no fragment files (START-LENGTH.bin) found"
+            ));
         }
     }
     segs.sort_by_key(|s| s.base);
@@ -424,7 +441,24 @@ pub fn rebuild_elf(arch: Arch, base_low: u64, segs: &[Segment], out: &str) -> Re
         }
     };
     // ELF header
-    w.extend_from_slice(&[0x7f, b'E', b'L', b'F', if is64 { 2 } else { 1 }, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    w.extend_from_slice(&[
+        0x7f,
+        b'E',
+        b'L',
+        b'F',
+        if is64 { 2 } else { 1 },
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]);
     u16w(&mut w, 3); // ET_DYN
     u16w(&mut w, e_machine);
     u32w(&mut w, 1); // version
@@ -502,14 +536,22 @@ pub fn rebuild_elf(arch: Arch, base_low: u64, segs: &[Segment], out: &str) -> Re
         shdr(
             &mut w,
             name_at[i] as u32,
-            1, // PROGBITS
+            1,   // PROGBITS
             0x7, // WAX
             s.base - base_low,
             data_at[i] as u64,
             s.data.len() as u64,
         );
     }
-    shdr(&mut w, strtab_at as u32, 3, 0, 0, shstr_at as u64, names.len() as u64);
+    shdr(
+        &mut w,
+        strtab_at as u32,
+        3,
+        0,
+        0,
+        shstr_at as u64,
+        names.len() as u64,
+    );
     std::fs::write(out, w).map_err(|e| format!("{out}: {e}"))
 }
 
@@ -545,9 +587,17 @@ fn find<R: Read + Seek>(
         // lib lives in a config split or an install-time asset pack
         let bundle = || {
             depth > 0
-                && [".apk", ".apks", ".xapk", ".apkm", ".zip", ".obb", ".assetpack"]
-                    .iter()
-                    .any(|e| n.to_lowercase().ends_with(e))
+                && [
+                    ".apk",
+                    ".apks",
+                    ".xapk",
+                    ".apkm",
+                    ".zip",
+                    ".obb",
+                    ".assetpack",
+                ]
+                .iter()
+                .any(|e| n.to_lowercase().ends_with(e))
         };
         let kind = if meta.is_none() && n.ends_with("Metadata/global-metadata.dat") {
             1
@@ -744,9 +794,21 @@ impl Layout {
         // byte offset of each field in the typedef record, given which fields are present
         let (has_custom, has_rgctx) = (sub == 0, sub <= 1);
         let mut l = Layout::v27();
-        l.method_rec = if sub == 0 { 56 } else if sub == 1 { 52 } else { 32 };
+        l.method_rec = if sub == 0 {
+            56
+        } else if sub == 1 {
+            52
+        } else {
+            32
+        };
         l.m_method_index = (sub <= 1).then_some(if sub == 0 { 24 } else { 20 });
-        l.m_token = if sub == 0 { 44 } else if sub == 1 { 40 } else { 20 };
+        l.m_token = if sub == 0 {
+            44
+        } else if sub == 1 {
+            40
+        } else {
+            20
+        };
         l.f_token = if sub == 0 { 12 } else { 8 };
         l.field_rec = if sub == 0 { 16 } else { 12 };
         l.image_rec = if sub == 0 { 32 } else { 40 };
@@ -1014,10 +1076,7 @@ fn unprotect(md: &[u8]) -> (Cow<'static, [u8]>, Option<String>) {
     if let Some((key, dec)) = xor_whole_file(md, 1) {
         return (
             Cow::Owned(dec),
-            Some(format!(
-                "metadata single-byte XOR key {:#04x}",
-                key[0]
-            )),
+            Some(format!("metadata single-byte XOR key {:#04x}", key[0])),
         );
     }
     for len in 2..=8u8 {
@@ -1071,7 +1130,11 @@ fn xor_head(md: &[u8], len: u8) -> Option<(Vec<u8>, Vec<u8>)> {
     };
     for key in keys {
         if dec_head(&key) {
-            let dec: Vec<u8> = md.iter().zip(key.iter().cycle()).map(|(&b, &k)| b ^ k).collect();
+            let dec: Vec<u8> = md
+                .iter()
+                .zip(key.iter().cycle())
+                .map(|(&b, &k)| b ^ k)
+                .collect();
             return Some((key, dec));
         }
     }
@@ -1198,20 +1261,14 @@ fn usage_map(g: &Game, meta: &Meta) -> HashMap<u64, usize> {
     let p = g.arch.ptr();
     for l in 0..lists.1 / 8 {
         let lo = lists.0 + l * 8;
-        let (start, count) = (
-            u(&meta.md, lo, 4) as usize,
-            u(&meta.md, lo + 4, 4) as usize,
-        );
+        let (start, count) = (u(&meta.md, lo, 4) as usize, u(&meta.md, lo + 4, 4) as usize);
         for i in 0..count {
             let k = start + i;
             let po = pairs.0 + k * 8;
             if po + 8 > pairs.0 + pairs.1 {
                 continue;
             }
-            let (dest, enc) = (
-                u(&meta.md, po, 4),
-                u(&meta.md, po + 4, 4) as u32,
-            );
+            let (dest, enc) = (u(&meta.md, po, 4), u(&meta.md, po + 4, 4) as u32);
             // pre-27 encoding: kind in bits 31..29, the index in the low 29 bits
             if enc >> 29 == 5 {
                 out.insert(r.metadata_usages + dest * p, (enc & 0x1fff_ffff) as usize);
@@ -1505,9 +1562,7 @@ impl Game {
         g_.unity = g_
             .unity_string()
             .map(|v| (v.to_string(), false))
-            .or_else(|| {
-                unity_from_meta(meta.ver, meta.sub).map(|v| (v.to_string(), true))
-            });
+            .or_else(|| unity_from_meta(meta.ver, meta.sub).map(|v| (v.to_string(), true)));
 
         // pre-v27 games reference literals through metadataUsages slots: the registration
         // (for the slot array's address) and the metadata's usage pairs give the mapping
@@ -1521,10 +1576,14 @@ impl Game {
             // the types table: the registration's, or its own scan when the registration
             // was not found — field names, attrs (static/const) and the offset fallback
             // all need it
-            g_.types = g_.regs.as_ref().map(|r| Types {
-                addr: r.types,
-                count: r.num_types,
-            }).filter(|t| t.count > 0 && g_.off(t.addr).is_some());
+            g_.types = g_
+                .regs
+                .as_ref()
+                .map(|r| Types {
+                    addr: r.types,
+                    count: r.num_types,
+                })
+                .filter(|t| t.count > 0 && g_.off(t.addr).is_some());
             if g_.types.is_none() {
                 g_.types = g_.find_types(meta);
                 if g_.types.is_some() {
@@ -1557,16 +1616,17 @@ impl Game {
             // what could not be had — explicit, not silently missing
             if g_.regs.is_none() {
                 g_.failures.push(
-                    "metadata registration not found: offsets and sizes are computed estimates".into(),
+                    "metadata registration not found: offsets and sizes are computed estimates"
+                        .into(),
                 );
             }
             if g_.types.is_none() {
-                g_.failures.push(
-                    "types table not found: field types read as type#N".into(),
-                );
+                g_.failures
+                    .push("types table not found: field types read as type#N".into());
             }
             if g_.classes.is_empty() {
-                g_.failures.push("no classes could be read from the metadata".into());
+                g_.failures
+                    .push("no classes could be read from the metadata".into());
             } else {
                 let skipped = meta.td_count.saturating_sub(g_.classes.len());
                 if skipped > 0 {
@@ -1738,13 +1798,20 @@ impl Game {
             methods,
             literals: doc["literals"]
                 .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
                 .unwrap_or_default(),
             meta_ver: doc["metadata_version"].as_u64().unwrap_or_default() as u32,
             meta_detail: str(doc, "metadata_version_detail").unwrap_or_default(),
-            unity: doc["unity"]
-                .as_str()
-                .map(|u| (u.to_string(), doc["unity_estimated"].as_bool().unwrap_or(false))),
+            unity: doc["unity"].as_str().map(|u| {
+                (
+                    u.to_string(),
+                    doc["unity_estimated"].as_bool().unwrap_or(false),
+                )
+            }),
             protected: str(doc, "protected"),
             regs: None,
             classes,
@@ -1752,12 +1819,20 @@ impl Game {
             types: None,
             salvage: doc["salvage"]
                 .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
                 .unwrap_or_default(),
             sections,
             failures: doc["failures"]
                 .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
                 .unwrap_or_default(),
             cached: true,
         };
@@ -2351,13 +2426,16 @@ impl Game {
         let Some(o) = self.off(m.addr) else {
             return false;
         };
-        let d = self.so.get(o..(o + 8).min(self.so.len())).unwrap_or_default();
+        let d = self
+            .so
+            .get(o..(o + 8).min(self.so.len()))
+            .unwrap_or_default();
         if d.is_empty() || d.iter().all(|&b| b == 0) {
             return true;
         }
         match (self.arch, m.thumb) {
             (Arch::Arm64, _) => d.len() >= 4 && d[..4] == [0xc0, 0x03, 0x5f, 0xd6], // ret
-            (Arch::Arm32, true) => d.len() >= 2 && d[..2] == [0x70, 0x47], // bx lr
+            (Arch::Arm32, true) => d.len() >= 2 && d[..2] == [0x70, 0x47],          // bx lr
             (Arch::Arm32, false) => d.len() >= 4 && d[..4] == [0x1e, 0xff, 0x2f, 0xe1], // bx lr
         }
     }
@@ -2553,7 +2631,13 @@ impl Game {
         for r in sigs {
             let label: String = r.methods[0]
                 .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
                 .collect();
             let mut sig = format!("static const unsigned char sig_{label}[] = {{");
             let mut mask = format!("static const unsigned char mask_{label}[] = {{");
@@ -2596,7 +2680,13 @@ impl Game {
         for r in sigs {
             let label: String = r.methods[0]
                 .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
                 .collect();
             let mut sig = String::from("new byte[] {");
             let mut mask = String::from("new bool[] {");
@@ -2864,8 +2954,7 @@ fn computed_layout(
                 .type_at(parent_ty)
                 .filter(|_| parent_ty != (1u64 << (8 * lay.type_w as u64)) - 1)
                 && matches!((bits >> 16) & 0xff, 0x11 | 0x12)
-                && let Some((ps, _pa, _)) =
-                    computed_layout(g, meta, data as u32, depth + 1, memo)
+                && let Some((ps, _pa, _)) = computed_layout(g, meta, data as u32, depth + 1, memo)
             {
                 cur = ps;
             }
@@ -2883,10 +2972,10 @@ fn computed_layout(
             }
             let (sz, mut al) = match g.type_at(ft) {
                 // a value-type field: its own layout, recursively (align included)
-                Some((d, bits)) if (bits >> 16) & 0xff == 0x11 => computed_layout(
-                    g, meta, d as u32, depth + 1, memo,
-                )
-                .map_or((p, p), |(s, a, _)| (s, a)),
+                Some((d, bits)) if (bits >> 16) & 0xff == 0x11 => {
+                    computed_layout(g, meta, d as u32, depth + 1, memo)
+                        .map_or((p, p), |(s, a, _)| (s, a))
+                }
                 Some((_, bits)) => primitive_size(bits, p),
                 None => (p, p),
             };
@@ -2910,11 +2999,11 @@ fn computed_layout(
 /// the reference kinds (classes, strings, arrays, pointers, generics).
 fn primitive_size(bits: u32, p: i64) -> (i64, i64) {
     match (bits >> 16) & 0xff {
-        0x01 => (0, 1),                    // void
-        0x02 | 0x04 | 0x05 => (1, 1),      // bool, sbyte, byte
-        0x03 | 0x06 | 0x07 => (2, 2),      // char (UTF-16), short, ushort
-        0x08 | 0x09 | 0x0c => (4, 4),      // int, uint, float
-        0x0a | 0x0b | 0x0d => (8, 8),      // long, ulong, double
+        0x01 => (0, 1),               // void
+        0x02 | 0x04 | 0x05 => (1, 1), // bool, sbyte, byte
+        0x03 | 0x06 | 0x07 => (2, 2), // char (UTF-16), short, ushort
+        0x08 | 0x09 | 0x0c => (4, 4), // int, uint, float
+        0x0a | 0x0b | 0x0d => (8, 8), // long, ulong, double
         _ => (p, p),
     }
 }
@@ -2945,10 +3034,7 @@ fn obfuscation_reason(name: &str, fields: &[FieldDef]) -> Option<String> {
     if fields.len() < 5 {
         return None;
     }
-    let hits = fields
-        .iter()
-        .filter(|f| renamed_name(&f.name))
-        .count();
+    let hits = fields.iter().filter(|f| renamed_name(&f.name)).count();
     let ratio = hits as f64 / fields.len() as f64;
     (hits >= 5 && ratio >= 0.6).then(|| {
         format!(
@@ -3057,8 +3143,7 @@ fn dump_classes(g: &Game, meta: &Meta) -> Vec<ClassDef> {
             // else the computed layout (statics/consts skipped there)
             let offset = if offs.get(i).is_some_and(|&v| v >= 0) {
                 Some(offs[i] as i64)
-            } else if let Some(Some((_, _, cofs))) =
-                computed.as_ref().filter(|_| !binary_offsets)
+            } else if let Some(Some((_, _, cofs))) = computed.as_ref().filter(|_| !binary_offsets)
                 && let Some(off) = cofs.get(i).copied().flatten()
             {
                 Some(off)

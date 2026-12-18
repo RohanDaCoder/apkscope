@@ -31,19 +31,13 @@ fn unity_version_strings() {
 fn unity_version_fallback() {
     // verified against Il2CppInspector's table, Il2CppDumper's support commits and the
     // METADATA_VERSION constants of Unity's own runtime headers
-    assert_eq!(
-        unity_from_meta(24, 0),
-        Some("2017.1-2018.2")
-    );
+    assert_eq!(unity_from_meta(24, 0), Some("2017.1-2018.2"));
     assert_eq!(unity_from_meta(24, 1), Some("2018.3-2019.1"));
     assert_eq!(unity_from_meta(24, 2), Some("2019.1-2019.3"));
     assert_eq!(unity_from_meta(24, 4), Some("2019.4-2020.1"));
     assert_eq!(unity_from_meta(27, 0), Some("2020.2-2021.1"));
     assert_eq!(unity_from_meta(29, 0), Some("2021.2-2023.x"));
-    assert_eq!(
-        unity_from_meta(31, 0),
-        Some("2022.3.34+ / 2023.x / 6000.0")
-    );
+    assert_eq!(unity_from_meta(31, 0), Some("2022.3.34+ / 2023.x / 6000.0"));
     assert!(unity_from_meta(38, 0).unwrap().contains("Unity 6"));
     assert_eq!(unity_from_meta(30, 0), None);
 }
@@ -407,14 +401,43 @@ fn unsupported_version_is_rejected() {
 // them. Header lengths double as the subversion signal (the first section sits at 248
 // for v24.0, 272 for v24.1, 264 for v24.2+; v27-v29 headers are 256).
 fn build_meta_pre38(ver: u32, sub: u8) -> Vec<u8> {
-    let (td_rec, td_parent, td_fs, td_ms, td_mc, td_fc, td_bit, td_tok, m_rec, m_tok, m_midx, f_rec, f_tok, i_rec) =
-        match (ver, sub) {
-            (24, 0) => (104, 24, 48, 52, 80, 84, 96, 100, 56, 44, Some(24usize), 16, 12, 32),
-            (24, 1) => (100, 20, 44, 48, 76, 80, 92, 96, 52, 40, Some(20), 12, 8, 40),
-            (24, _) => (92, 20, 36, 40, 68, 72, 84, 88, 32, 20, None, 12, 8, 40),
-            (27, _) | (29, _) => (88, 16, 32, 36, 64, 68, 80, 84, 32, 20, None, 12, 8, 40),
-            _ => panic!("not a pre-v38 family"),
-        };
+    let (
+        td_rec,
+        td_parent,
+        td_fs,
+        td_ms,
+        td_mc,
+        td_fc,
+        td_bit,
+        td_tok,
+        m_rec,
+        m_tok,
+        m_midx,
+        f_rec,
+        f_tok,
+        i_rec,
+    ) = match (ver, sub) {
+        (24, 0) => (
+            104,
+            24,
+            48,
+            52,
+            80,
+            84,
+            96,
+            100,
+            56,
+            44,
+            Some(24usize),
+            16,
+            12,
+            32,
+        ),
+        (24, 1) => (100, 20, 44, 48, 76, 80, 92, 96, 52, 40, Some(20), 12, 8, 40),
+        (24, _) => (92, 20, 36, 40, 68, 72, 84, 88, 32, 20, None, 12, 8, 40),
+        (27, _) | (29, _) => (88, 16, 32, 36, 64, 68, 80, 84, 32, 20, None, 12, 8, 40),
+        _ => panic!("not a pre-v38 family"),
+    };
     let mut strings = Vec::new();
     let sid = |s: &str, strings: &mut Vec<u8>| {
         let at = strings.len() as u64;
@@ -513,7 +536,17 @@ fn build_meta_pre38(ver: u32, sub: u8) -> Vec<u8> {
     };
     let mut tds = Vec::new();
     tds.extend(td_rec_build(s_player, s_ns, 0, 1, 0, 4, 0, 2, 0x0200_0001));
-    tds.extend(td_rec_build(s_mono, s_mono_ns, 1, -1, 0, 0, 0, 0, 0x0200_0002));
+    tds.extend(td_rec_build(
+        s_mono,
+        s_mono_ns,
+        1,
+        -1,
+        0,
+        0,
+        0,
+        0,
+        0x0200_0002,
+    ));
 
     // two images: the token check that tells v24.0 from v24.1 needs a second record
     let mut images = Vec::new();
@@ -569,7 +602,7 @@ fn build_meta_pre38(ver: u32, sub: u8) -> Vec<u8> {
         let mut lists = 0u32.to_le_bytes().to_vec(); // start: 0
         lists.extend_from_slice(&1u32.to_le_bytes()); // count: 1
         let mut pair = 1u32.to_le_bytes().to_vec(); // destinationIndex: 1
-        pair.extend_from_slice(&((5u32 << 29) | 0).to_le_bytes()); // kind 5, literal 0
+        pair.extend_from_slice(&(5u32 << 29).to_le_bytes()); // kind 5, literal 0
         (
             place(&lists, &mut md, &mut at),
             place(&pair, &mut md, &mut at),
@@ -577,7 +610,7 @@ fn build_meta_pre38(ver: u32, sub: u8) -> Vec<u8> {
     } else {
         (0, 0)
     };
-    let mut set = |i: usize, off: usize, size: usize, md: &mut Vec<u8>| {
+    let set = |i: usize, off: usize, size: usize, md: &mut Vec<u8>| {
         let o = 8 + i * 8;
         md[o..o + 4].copy_from_slice(&(off as u32).to_le_bytes());
         md[o + 4..o + 8].copy_from_slice(&(size as u32).to_le_bytes());
@@ -748,8 +781,7 @@ fn v244_assembly_records_detected() {
 #[test]
 fn v27_and_v29_parse_end_to_end() {
     for ver in [27u32, 29] {
-        let g = Game::new(&build_meta_pre38(ver, 0), arm32_dump_pre38(), None, false)
-            .unwrap();
+        let g = Game::new(&build_meta_pre38(ver, 0), arm32_dump_pre38(), None, false).unwrap();
         assert_eq!(g.meta_ver, ver);
         assert_eq!(g.meta_detail, ver.to_string());
         assert_eq!(g.methods.len(), 2, "v{ver} methods");
@@ -767,7 +799,11 @@ fn pre27_literals_through_usages_slots() {
     assert_eq!(g.regs.as_ref().unwrap().metadata_usages, 0x800);
     // method 1's pool word holds the usages slot 1 address (0x804) -> literal 0 via the pairs
     let (lits, _) = g.scan(0x1020, 0x1028, true);
-    assert_eq!(lits, vec![(0x1020u64, 0usize)], "the usages map resolves the slot");
+    assert_eq!(
+        lits,
+        vec![(0x1020u64, 0usize)],
+        "the usages map resolves the slot"
+    );
     // and the v27+ lazy slot (method 0's pool word) still resolves directly
     let (lits, _) = g.scan(0x1000, 0x1008, true);
     assert_eq!(lits, vec![(0x1000u64, 0usize)]);
@@ -932,16 +968,14 @@ fn flat_dump_picks_the_arch_with_methods() {
     assert_eq!(g.methods.len(), 1);
 }
 
-
 #[test]
 fn types_scan_and_computed_offsets_when_registration_missing() {
     // the registration is gone (no anchor slot holds the td count): the types table is
     // found by its own scan and the offsets/sizes come out of the layout engine
     let mut so = arm32_dump_pre38();
     // break the metadata-registration anchor (slot 12 at 0x330) and its arrays
-    for at in [0x330u32] {
-        so[at as usize..at as usize + 4].copy_from_slice(&0u32.to_le_bytes());
-    }
+    // break the metadata-registration anchor (slot 12 at 0x330)
+    so[0x330..0x334].copy_from_slice(&0u32.to_le_bytes());
     let g = Game::new(&build_meta_pre38(24, 2), so, None, true).unwrap();
     assert!(g.regs.is_none(), "the anchor is gone");
     let player = g.classes.iter().find(|c| c.name == "Game.Player").unwrap();
@@ -1042,7 +1076,11 @@ fn clamped_section_is_salvaged() {
     assert!(g.sections.iter().any(|s| s.name == "strings" && s.clamped));
     // the classes still come out: the table was clamped, not dropped
     assert!(g.classes.iter().any(|c| c.name == "Game.Player"));
-    assert!(g.sections.iter().any(|s| s.name == "typedefs" && !s.clamped));
+    assert!(
+        g.sections
+            .iter()
+            .any(|s| s.name == "typedefs" && !s.clamped)
+    );
 }
 
 #[test]
@@ -1052,7 +1090,7 @@ fn encrypted_metadata_reports_entropy() {
         .map(|i| {
             let mut x = i.wrapping_mul(0x9E37_79B1);
             x ^= x >> 16;
-            x = x.wrapping_mul(0x45d9_f3b);
+            x = x.wrapping_mul(0x045d_9f3b);
             x ^= x >> 16;
             x as u8
         })
@@ -1098,12 +1136,21 @@ fn aob_formats_filter_and_dedup() {
     // csv: one row, mode thumb, empty true
     let csv = g.aob_csv(&sigs);
     assert!(csv.starts_with("addr,mode,methods,image,empty,aob"));
-    assert!(csv.contains("thumb,Game.Player::get_health,\"Assembly-CSharp.dll\",true"), "{csv}");
+    assert!(
+        csv.contains("thumb,Game.Player::get_health,\"Assembly-CSharp.dll\",true"),
+        "{csv}"
+    );
     // the C header: a mask with 0xFF for the bx lr bytes
     let cpp = g.aob_cpp(&sigs);
     assert!(cpp.contains("aob_sig_t AOB[]"), "{cpp}");
-    assert!(cpp.contains("sig_Game_Player__get_health[] = {0x70,0x47,0x00,0xBF}"), "{cpp}");
-    assert!(cpp.contains("mask_Game_Player__get_health[] = {0xFF,0xFF,0xFF,0xFF}"), "{cpp}");
+    assert!(
+        cpp.contains("sig_Game_Player__get_health[] = {0x70,0x47,0x00,0xBF}"),
+        "{cpp}"
+    );
+    assert!(
+        cpp.contains("mask_Game_Player__get_health[] = {0xFF,0xFF,0xFF,0xFF}"),
+        "{cpp}"
+    );
     // the C# table
     let cs = g.aob_cs(&sigs);
     assert!(cs.contains("GAME_PLAYER__GET_HEALTH_Name"), "{cs}");
@@ -1174,7 +1221,10 @@ fn segmented_dumps_merge_and_rebuild_as_elf() {
     let seg0 = secs.iter().find(|s| s.addr == 0 && s.ty == 1).unwrap();
     assert_eq!(seg0.size as usize, 0x700);
     // the bytes survived: the .dll name lands where the flat dump had it
-    assert_eq!(&elf[seg0.off as usize + 0x100..seg0.off as usize + 0x104], b"Asse");
+    assert_eq!(
+        &elf[seg0.off as usize + 0x100..seg0.off as usize + 0x104],
+        b"Asse"
+    );
 }
 
 #[test]
@@ -1292,7 +1342,13 @@ fn obfuscated_members_are_flagged_by_shape() {
             })
             .collect::<Vec<_>>()
     };
-    assert!(obfuscation_reason("Game.Player", &fields(&["health", "position", "speed", "hp", "isAlive"])).is_none());
+    assert!(
+        obfuscation_reason(
+            "Game.Player",
+            &fields(&["health", "position", "speed", "hp", "isAlive"])
+        )
+        .is_none()
+    );
     // a renamed class: five short machine-style names out of six
     let reason =
         obfuscation_reason("a.b", &fields(&["a", "b7", "c12", "Z9", "e", "health"])).unwrap();
