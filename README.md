@@ -544,7 +544,14 @@ Nothing is signed unless you call `sign`. Fallible functions return `apkscope_co
   to the file and the repairs are listed (salvage notes, per-section state) in --dump --json,
   which also fills registrations (addresses), failures and protected explicitly.
   The Unity version falls back to an estimate from the metadata version when the .so string is
-  stripped. `--field`/`--type` offsets come from the binary's field-offset tables when found;
+  stripped. `--diff OLD NEW` compares two `--dump --json` outputs (or APKs) — classes and fields
+  that appeared or disappeared, types that changed, and the cheat-update question answered
+  exactly: offsets, sizes and method addresses that moved (text sections or one JSON object).
+  Dump results are cached under `~/.cache/apkscope/il2cpp/` keyed by the metadata + lib contents,
+  so repeated `--dump` / `--field` / `--type` / `--literals` / method listings are served without
+  re-parsing or re-scanning (`--no-cache` re-parses; `--uses`, `--method` and `--aob` need the
+  code and always run the full parse). `--field`/`--type` offsets come from the binary's
+  field-offset tables when found;
   when the registration is missing, the types table is located by its own scan (validated by the
   typedefs' byval indices) and offsets/sizes are computed from field order, type sizes, alignment
   and inheritance, marked `computed` in text and JSON; fields are flagged `static`/`const` from

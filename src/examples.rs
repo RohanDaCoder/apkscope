@@ -226,7 +226,9 @@ Examples:
   apkscope il2cpp game.apk --aob                     a masked scan signature per method (for memory scanners)
   apkscope il2cpp game.apk --aob --aob-filter Player --aob-format cpp   only one class, as a C header table
   apkscope il2cpp --so <dump-dir> --metadata global-metadata.dat --rebuild-so rebuilt.so
-                                                      Frida ranges load as one image and rebuild as an ELF";
+                                                      Frida ranges load as one image and rebuild as an ELF
+  apkscope il2cpp game.apk --dump --json -o v1.json   save the dump (cached for next time)
+  apkscope il2cpp --diff v1.json v2.json             what moved between two game versions";
 
 pub const FLUTTER: &str = "\
 Examples:
