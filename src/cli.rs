@@ -745,6 +745,12 @@ pub struct Il2cppArgs {
     /// with --so: write the (reconstructed) image as a loadable ELF with the captured addresses, for IDA/Ghidra
     #[arg(long = "rebuild-so", value_name = "OUT")]
     pub rebuild_so: Option<String>,
+    /// diff two game versions: --dump --json outputs (or APKs) — classes, fields, offsets, methods that moved
+    #[arg(long = "diff", value_names = ["OLD", "NEW"], num_args = 2)]
+    pub diff: Vec<String>,
+    /// do not read or write the parsed-dump cache (slower, always re-parses)
+    #[arg(long = "no-cache")]
+    pub no_cache: bool,
 }
 
 #[derive(Args)]

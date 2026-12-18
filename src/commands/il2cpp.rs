@@ -6,6 +6,9 @@ use crate::session;
 use serde_json::json;
 
 pub fn il2cpp(a: &Il2cppArgs) -> Result<(), String> {
+    if !a.diff.is_empty() {
+        return diff(a);
+    }
     // the field/type search reads the same class dump
     let dump = a.dump || a.field.is_some() || a.type_.is_some();
     if (a.so.is_some() || a.metadata.is_some()) && a.inputs.is_empty() {
@@ -31,11 +34,26 @@ pub fn il2cpp(a: &Il2cppArgs) -> Result<(), String> {
                     None
                 };
                 let meta = std::fs::read(m).map_err(|e| format!("{m}: {e}"))?;
+                // the parsed-dump cache covers the raw pair too (keyed by both contents)
+                let so_bytes = |plain: &str| std::fs::read(plain).ok();
+                let cached = if dump && !a.no_cache {
+                    let key = match &segs {
+                        Some((_, _, img)) => Some(img.clone()),
+                        None => so_bytes(s),
+                    };
+                    key.and_then(|k| crate::il2cpp::cache_read(&meta, &k, None))
+                } else {
+                    None
+                };
+                if let Some(g) = cached {
+                    crate::note!("served from the parsed-dump cache (--no-cache re-parses)");
+                    return run(a, g);
+                }
                 let g = match segs {
-                    Some((base_low, segs, img)) => {
-                        let g = crate::il2cpp::Game::new(&meta, img, None, dump)?;
+                    Some((base_low, ref segs, ref img)) => {
+                        let g = crate::il2cpp::Game::new(&meta, img.clone(), None, dump)?;
                         if let Some(out) = &a.rebuild_so {
-                            crate::il2cpp::rebuild_elf(g.arch, base_low, &segs, out)?;
+                            crate::il2cpp::rebuild_elf(g.arch, base_low, segs, out)?;
                             crate::note!("wrote {out}: a loadable ELF, one PT_LOAD per fragment");
                         }
                         g
@@ -54,6 +72,15 @@ pub fn il2cpp(a: &Il2cppArgs) -> Result<(), String> {
                         g
                     }
                 };
+                if dump && !a.no_cache && !g.cached {
+                    let key = match &segs {
+                        Some((_, _, img)) => Some(img.clone()),
+                        None => so_bytes(s),
+                    };
+                    if let Some(k) = key {
+                        crate::il2cpp::cache_write(&g, &meta, &k, None);
+                    }
+                }
                 run(a, g)
             }
             (Some(_), None) => Err("--so also needs --metadata (the raw file-pair input)".into()),
@@ -495,3 +522,157 @@ fn aob(
         )),
     }
 }
+
+/// `--diff OLD NEW`: what changed between two game versions. OLD and NEW are `--dump
+/// --json` outputs (or APKs / xapks, dumped on the fly): classes and fields that
+/// appeared, disappeared, changed type, and — the cheat-update question — offsets,
+/// sizes and method addresses that moved.
+fn diff(a: &Il2cppArgs) -> Result<(), String> {
+    let load_dump = |p: &str| -> Result<serde_json::Value, String> {
+        let bytes = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
+        if bytes.first() == Some(&b'{') {
+            serde_json::from_slice(&bytes).map_err(|e| format!("{p}: {e}"))
+        } else if bytes.get(..2) == Some(b"PK") {
+            // an APK / XAPK: run the dump pipeline (through the cache)
+            let g = crate::il2cpp::load(&[p.to_string()], a.abi.as_deref(), true)?;
+            Ok(g.dump_doc())
+        } else {
+            Err(format!("{p}: neither a --dump --json output nor an APK"))
+        }
+    };
+    let (old, new) = (load_dump(&a.diff[0])?, load_dump(&a.diff[1])?);
+    let (lines, doc) = diff_docs(&old, &new);
+    if cli::out_opts().json {
+        return cli::emit(&format!("{doc}\n"));
+    }
+    cli::emit_list(&lines)
+}
+
+/// The diff of two dump documents: text lines (## sections, +/-/~ entries) and the same
+/// as a machine-readable JSON object.
+fn diff_docs(old: &serde_json::Value, new: &serde_json::Value) -> (Vec<String>, serde_json::Value) {
+    fn classes(v: &serde_json::Value) -> std::collections::BTreeMap<String, &serde_json::Value> {
+        v["classes"]
+            .as_array()
+            .map(|a| a.iter().map(|c| (c["name"].as_str().unwrap_or("").to_string(), c)).collect())
+            .unwrap_or_default()
+    }
+    let methods = |v: &serde_json::Value| -> std::collections::BTreeMap<String, String> {
+        v["methods"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|m| {
+                        let n = m["method"].as_str()?;
+                        let addr = m["addr"].as_str()?;
+                        Some((n.to_string(), addr.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (oc, nc) = (classes(old), classes(new));
+    let mut lines = Vec::new();
+    let mut doc = json!({"schema": {"name": "apkscope.il2cpp.diff", "version": 1}});
+    // classes added / removed
+    let (added, gone): (Vec<&String>, Vec<&String>) = (
+        nc.keys().filter(|k| !oc.contains_key(*k)).collect(),
+        oc.keys().filter(|k| !nc.contains_key(*k)).collect(),
+    );
+    lines.push(format!("## classes: +{} -{}", added.len(), gone.len()));
+    lines.extend(added.iter().map(|k| format!("+ {k}")));
+    lines.extend(gone.iter().map(|k| format!("- {k}")));
+    doc["classes"] = json!({
+        "added": added, "removed": gone,
+    });
+    // fields of the classes both versions have: added, removed, retyped
+    let mut f_added = Vec::new();
+    let mut f_gone = Vec::new();
+    let mut f_typed = Vec::new();
+    let mut moved = Vec::new();
+    for (name, c) in oc.iter().filter(|(k, _)| nc.contains_key(*k)) {
+        let fields = |v: &serde_json::Value| -> std::collections::BTreeMap<String, (String, serde_json::Value)> {
+            v["fields"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|f| {
+                            Some((
+                                f["name"].as_str()?.to_string(),
+                                (f["type"].as_str()?.to_string(), f["offset"].clone()),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let new_c = &nc[name.as_str()];
+        let (of_, nf) = (fields(c), fields(new_c));
+        f_added.extend(nf.iter().filter(|(k, _)| !of_.contains_key(*k)).map(|(k, _)| format!("{name}#{k}")));
+        f_gone.extend(of_.iter().filter(|(k, _)| !nf.contains_key(*k)).map(|(k, _)| format!("{name}#{k}")));
+        for (k, (ty, off)) in nf.iter() {
+            if let Some((oty, ooff)) = of_.get(k) {
+                if ty != oty {
+                    f_typed.push(format!("~ {name}#{k}: {oty} -> {ty}"));
+                }
+                if off != ooff {
+                    moved.push(format!(
+                        "~ {name}#{k}: offset {} -> {}",
+                        ooff.as_i64().map(|v| format!("{v:#x}")).unwrap_or_else(|| ooff.to_string()),
+                        off.as_i64().map(|v| format!("{v:#x}")).unwrap_or_else(|| off.to_string())
+                    ));
+                }
+            }
+        }
+    }
+    lines.push(format!("## fields: +{} -{}", f_added.len(), f_gone.len()));
+    lines.extend(f_added.iter().map(|f| format!("+ {f}")));
+    lines.extend(f_gone.iter().map(|f| format!("- {f}")));
+    lines.extend(f_typed.iter().cloned());
+    doc["fields"] = json!({
+        "added": f_added, "removed": f_gone, "retyped": f_typed,
+    });
+    lines.push(format!("## offsets moved: {}", moved.len()));
+    lines.extend(moved.iter().cloned());
+    doc["moved_offsets"] = json!(moved);
+    // instance sizes that changed
+    let mut sizes = Vec::new();
+    for (name, c) in oc.iter().filter(|(k, _)| nc.contains_key(*k)) {
+        if c["size"] != nc[name.as_str()]["size"] {
+            sizes.push(format!(
+                "~ {name}: size {} -> {}",
+                c["size"], nc[name.as_str()]["size"]
+            ));
+        }
+    }
+    if !sizes.is_empty() {
+        lines.push(format!("## sizes: {}", sizes.len()));
+        lines.extend(sizes.iter().cloned());
+    }
+    doc["sizes"] = json!(sizes);
+    // methods of both: added, removed, relocated
+    let (om, nm) = (methods(old), methods(new));
+    let (m_added, m_gone): (Vec<&String>, Vec<&String>) = (
+        nm.keys().filter(|k| !om.contains_key(*k)).collect(),
+        om.keys().filter(|k| !nm.contains_key(*k)).collect(),
+    );
+    lines.push(format!("## methods: +{} -{}", m_added.len(), m_gone.len()));
+    lines.extend(m_added.iter().map(|k| format!("+ {k}")));
+    lines.extend(m_gone.iter().map(|k| format!("- {k}")));
+    let mut relocated = Vec::new();
+    for (k, addr) in nm.iter() {
+        if let Some(o) = om.get(k).filter(|o| *o != addr) {
+            relocated.push(format!("~ {k}: {o} -> {addr}"));
+        }
+    }
+    lines.push(format!("## method addresses moved: {}", relocated.len()));
+    lines.extend(relocated.iter().cloned());
+    doc["methods"] = json!({
+        "added": m_added, "removed": m_gone, "relocated": relocated,
+    });
+    (lines, doc)
+}
+
+#[cfg(test)]
+#[path = "../../tests/apkscope/commands_il2cpp.rs"]
+mod tests;
