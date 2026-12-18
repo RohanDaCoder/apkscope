@@ -223,7 +223,10 @@ Examples:
   apkscope il2cpp game.apk --dump --json             the same dump as one machine-readable JSON document
   apkscope il2cpp game.apk --field health            find fields and classes by name (class, offset, type)
   apkscope il2cpp game.apk --literals                the string-literal table (v31 records, XOR-decoded)
-  apkscope il2cpp game.apk --aob                     a masked scan signature per method (for memory scanners)";
+  apkscope il2cpp game.apk --aob                     a masked scan signature per method (for memory scanners)
+  apkscope il2cpp game.apk --aob --aob-filter Player --aob-format cpp   only one class, as a C header table
+  apkscope il2cpp --so <dump-dir> --metadata global-metadata.dat --rebuild-so rebuilt.so
+                                                      Frida ranges load as one image and rebuild as an ELF";
 
 pub const FLUTTER: &str = "\
 Examples:

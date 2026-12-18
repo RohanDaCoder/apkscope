@@ -529,7 +529,15 @@ Nothing is signed unless you call `sign`. Fallible functions return `apkscope_co
   v24.1 games resolve methods through the flat method-pointer array, v24.2+ through the per-image
   code-gen modules, both located by signature in stripped binaries, and pre-v27 string-literal
   uses are mapped through the metadataUsages slots the runtime would fill. Memory dumps of
-  libil2cpp (no ELF headers, addresses become file offsets) load through `--so`. Single-byte and short
+  libil2cpp (no ELF headers, addresses become file offsets) load through `--so`. Partial captures
+  too: `--so <dir>` reads Frida-style `START-LENGTH.bin` fragments (or a `ranges.json` manifest,
+  the format `extras/frida-il2cpp-capture.js` writes), merges them into one image — addresses
+  become offsets from the lowest captured base — and `--rebuild-so out.so` writes the image back
+  as a loadable ELF (one PT_LOAD per fragment) for IDA/Ghidra. The capture script hooks
+  `il2cpp_init`, saves the module's ranges before the game runs, scans writable memory for the
+  decrypted `global-metadata.dat` (magic + version + header-plausible length) after init, and
+  finds ranges through `/proc/self/maps`, so it also sees libil2cpp under native-bridge ARM
+  translation on x86 emulators where `enumerateModules` misses it. Single-byte and short
   repeating (2-8 byte) XOR'd metadata is detected and decoded via the known-plaintext header;
   a header no key decodes reports its entropy and says whether it looks encrypted or damaged,
   stronger ciphers are reported, not cracked. Runtime-patched or corrupt sections are clamped

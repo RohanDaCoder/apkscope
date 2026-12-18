@@ -706,7 +706,7 @@ pub struct Il2cppArgs {
     /// input APK / XAPK (one or more), or --so/--metadata for raw files
     #[arg(num_args = 0..)]
     pub inputs: Vec<String>,
-    /// raw libil2cpp.so (or a memory dump of one) instead of APK inputs
+    /// raw libil2cpp.so, a flat memory dump of one, a directory of dump fragments (START-LENGTH.bin) or a ranges.json manifest, instead of APK inputs
     #[arg(long, value_name = "FILE")]
     pub so: Option<String>,
     /// raw global-metadata.dat instead of APK inputs
@@ -742,6 +742,9 @@ pub struct Il2cppArgs {
     /// with --aob: the export format — text (default), json, csv, cpp (a C header table) or cs (a C# table)
     #[arg(long = "aob-format", value_name = "FMT", default_value = "text")]
     pub aob_format: String,
+    /// with --so: write the (reconstructed) image as a loadable ELF with the captured addresses, for IDA/Ghidra
+    #[arg(long = "rebuild-so", value_name = "OUT")]
+    pub rebuild_so: Option<String>,
 }
 
 #[derive(Args)]

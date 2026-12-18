@@ -236,6 +236,18 @@ fn il2cpp() {
         &["il2cpp", "a.apk", "--aob", "32", "--aob-format", "cs"],
         |c| assert!(matches!(c, Cmd::Il2cpp(_))),
     );
+    parses_as(
+        &[
+            "il2cpp",
+            "--so",
+            "captured-dir",
+            "--metadata",
+            "global-metadata.dat",
+            "--rebuild-so",
+            "rebuilt.so",
+        ],
+        |c| assert!(matches!(c, Cmd::Il2cpp(_))),
+    );
 }
 
 #[test]

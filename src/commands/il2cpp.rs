@@ -11,10 +11,57 @@ pub fn il2cpp(a: &Il2cppArgs) -> Result<(), String> {
     if (a.so.is_some() || a.metadata.is_some()) && a.inputs.is_empty() {
         let (so, md) = (a.so.as_deref(), a.metadata.as_deref());
         return match (so, md) {
-            (Some(s), Some(m)) => run(a, crate::il2cpp::load_raw(s, m, dump)?),
+            (Some(s), Some(m)) => {
+                // --so takes a file, a directory of START-LENGTH.bin fragments or a
+                // .json manifest — the latter two are merged into one image (addresses
+                // become offsets from the lowest captured base)
+                let is_dir = std::fs::metadata(s)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false);
+                let segs = if is_dir || s.ends_with(".json") {
+                    let (base_low, segs) = crate::il2cpp::load_segments(s)?;
+                    let img = crate::il2cpp::merge_segments(base_low, &segs)?;
+                    crate::note!(
+                        "merged {} fragment(s) from {:#x}: addresses are offsets from the lowest base",
+                        segs.len(),
+                        base_low
+                    );
+                    Some((base_low, segs, img))
+                } else {
+                    None
+                };
+                let meta = std::fs::read(m).map_err(|e| format!("{m}: {e}"))?;
+                let g = match segs {
+                    Some((base_low, segs, img)) => {
+                        let g = crate::il2cpp::Game::new(&meta, img, None, dump)?;
+                        if let Some(out) = &a.rebuild_so {
+                            crate::il2cpp::rebuild_elf(g.arch, base_low, &segs, out)?;
+                            crate::note!("wrote {out}: a loadable ELF, one PT_LOAD per fragment");
+                        }
+                        g
+                    }
+                    None => {
+                        let so = std::fs::read(s).map_err(|e| format!("{s}: {e}"))?;
+                        let g = crate::il2cpp::Game::new(&meta, so, None, dump)?;
+                        if let Some(out) = &a.rebuild_so {
+                            let segs = vec![crate::il2cpp::Segment {
+                                base: 0,
+                                data: std::fs::read(s).unwrap_or_default(),
+                            }];
+                            crate::il2cpp::rebuild_elf(g.arch, 0, &segs, out)?;
+                            crate::note!("wrote {out}: the flat dump wrapped as a loadable ELF");
+                        }
+                        g
+                    }
+                };
+                run(a, g)
+            }
             (Some(_), None) => Err("--so also needs --metadata (the raw file-pair input)".into()),
             _ => Err("--metadata also needs --so (the raw file-pair input)".into()),
         };
+    }
+    if !a.inputs.is_empty() && a.rebuild_so.is_some() {
+        return Err("--rebuild-so needs --so (the raw or dumped lib)".into());
     }
     if a.inputs.is_empty() {
         return Err(

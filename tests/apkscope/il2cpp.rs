@@ -1137,3 +1137,65 @@ fn method_empty_marks_immediate_returns() {
     let g = game_with_code(false, false, &[0u8; 8]);
     assert!(g.method_empty(&g.methods[0]));
 }
+
+#[test]
+fn segmented_dumps_merge_and_rebuild_as_elf() {
+    // a Frida-style capture: two fragments of an arm32 dump, named START-LENGTH.bin,
+    // with a 0x100 gap between them (memory the capture missed)
+    let dir = std::env::temp_dir().join(format!("apkscope-segs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let full = arm32_dump_pre38();
+    let (a, b) = full.split_at(0x700);
+    std::fs::write(dir.join("7a000000000-700.bin"), a).unwrap();
+    std::fs::write(
+        dir.join(format!("{:x}-{}.bin", 0x7a000000000u64 + 0x800, b.len())),
+        b,
+    )
+    .unwrap();
+    // --so <dir>: fragments load, merge (gap zero-filled), analysis sees both halves
+    let (base_low, segs) = crate::il2cpp::load_segments(dir.to_str().unwrap()).unwrap();
+    assert_eq!(base_low, 0x7a000000000);
+    assert_eq!(segs.len(), 2);
+    let img = crate::il2cpp::merge_segments(base_low, &segs).unwrap();
+    assert_eq!(img.len(), 0x700 + 0x100 + b.len());
+    let g = Game::new(&build_meta_pre38(24, 2), img, None, false).unwrap();
+    assert_eq!(g.arch, Arch::Arm32);
+    assert_eq!(g.methods.len(), 2, "the code fragment carries both methods");
+    // --rebuild-so: a loadable ELF with one PT_LOAD per fragment at the captured addresses
+    let out = dir.join("rebuilt.so");
+    crate::il2cpp::rebuild_elf(g.arch, base_low, &segs, out.to_str().unwrap()).unwrap();
+    let elf = std::fs::read(&out).unwrap();
+    // the rebuilt ELF parses back through the same section reader, same arch, and the
+    // first fragment's data sits at vaddr 0 (the offset from the lowest base)
+    let (secs, arch, flat) = sections(&elf).unwrap();
+    assert_eq!(arch, Some(Arch::Arm32));
+    assert!(!flat);
+    let seg0 = secs.iter().find(|s| s.addr == 0 && s.ty == 1).unwrap();
+    assert_eq!(seg0.size as usize, 0x700);
+    // the bytes survived: the .dll name lands where the flat dump had it
+    assert_eq!(&elf[seg0.off as usize + 0x100..seg0.off as usize + 0x104], b"Asse");
+}
+
+#[test]
+fn ranges_json_manifest_loads() {
+    // a manifest capture: ranges.json pointing at fragment files
+    let dir = std::env::temp_dir().join(format!("apkscope-manifest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let so = arm32_dump_pre38();
+    std::fs::write(dir.join("chunk0.bin"), &so[..0x700]).unwrap();
+    std::fs::write(dir.join("chunk1.bin"), &so[0x700..]).unwrap();
+    let manifest = format!(
+        r#"[{{"base": "0x1000", "file": "chunk0.bin"}}, {{"base": "0x1800", "size": {}, "file": "chunk1.bin"}}]"#,
+        so.len() - 0x700
+    );
+    std::fs::write(dir.join("ranges.json"), manifest).unwrap();
+    let (base_low, segs) =
+        crate::il2cpp::load_segments(dir.join("ranges.json").to_str().unwrap()).unwrap();
+    assert_eq!(base_low, 0x1000);
+    assert_eq!(segs.len(), 2);
+    assert_eq!(segs[1].base, 0x1800);
+    let img = crate::il2cpp::merge_segments(base_low, &segs).unwrap();
+    assert_eq!(img.len(), 0x800 + (so.len() - 0x700));
+}
