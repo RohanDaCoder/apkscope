@@ -29,12 +29,23 @@ fn unity_version_strings() {
 
 #[test]
 fn unity_version_fallback() {
+    // verified against Il2CppInspector's table, Il2CppDumper's support commits and the
+    // METADATA_VERSION constants of Unity's own runtime headers
     assert_eq!(
-        unity_from_meta(31),
-        Some("2022.3.16+ / 2023.x / 6000.0-6000.2")
+        unity_from_meta(24, 0),
+        Some("2017.1-2018.2")
     );
-    assert!(unity_from_meta(38).unwrap().contains("Unity 6"));
-    assert_eq!(unity_from_meta(30), None);
+    assert_eq!(unity_from_meta(24, 1), Some("2018.3-2019.1"));
+    assert_eq!(unity_from_meta(24, 2), Some("2019.1-2019.3"));
+    assert_eq!(unity_from_meta(24, 4), Some("2019.4-2020.1"));
+    assert_eq!(unity_from_meta(27, 0), Some("2020.2-2021.1"));
+    assert_eq!(unity_from_meta(29, 0), Some("2021.2-2023.x"));
+    assert_eq!(
+        unity_from_meta(31, 0),
+        Some("2022.3.34+ / 2023.x / 6000.0")
+    );
+    assert!(unity_from_meta(38, 0).unwrap().contains("Unity 6"));
+    assert_eq!(unity_from_meta(30, 0), None);
 }
 
 #[test]
@@ -382,11 +393,361 @@ fn v31_literal_blob_is_xor_protected() {
 #[test]
 fn unsupported_version_is_rejected() {
     let mut md = build_metadata(31);
-    md[4..8].copy_from_slice(&27u32.to_le_bytes());
+    md[4..8].copy_from_slice(&21u32.to_le_bytes());
     let Err(e) = Game::new(&md, arm32_dump(), None, false) else {
-        panic!("v27 must be rejected")
+        panic!("v21 must be rejected")
     };
-    assert!(e.contains("v27"), "{e}");
+    assert!(e.contains("v21"), "{e}");
+}
+
+// ---------------- the pre-v38 families: v24.0 / v24.1 / v24.2 / v24.4 / v27 / v29 ----------------
+// Same 2-class game as build_metadata(31) — Game.Player with fields health:int and
+// position:int[] and two methods, plus a second, empty image — but with each family's
+// record layouts, exactly as Il2CppDumper's MetadataClass.cs [Version] attributes place
+// them. Header lengths double as the subversion signal (the first section sits at 248
+// for v24.0, 272 for v24.1, 264 for v24.2+; v27-v29 headers are 256).
+fn build_meta_pre38(ver: u32, sub: u8) -> Vec<u8> {
+    let (td_rec, td_parent, td_fs, td_ms, td_mc, td_fc, td_tok, m_rec, m_tok, m_midx, f_rec, f_tok, i_rec) =
+        match (ver, sub) {
+            (24, 0) => (104, 24, 48, 52, 80, 84, 100, 56, 44, Some(24usize), 16, 12, 32),
+            (24, 1) => (100, 20, 44, 48, 76, 80, 96, 52, 40, Some(20), 12, 8, 40),
+            (24, _) => (92, 20, 36, 40, 68, 72, 88, 32, 20, None, 12, 8, 40),
+            (27, _) | (29, _) => (88, 16, 32, 36, 64, 68, 84, 32, 20, None, 12, 8, 40),
+            _ => panic!("not a pre-v38 family"),
+        };
+    let mut strings = Vec::new();
+    let sid = |s: &str, strings: &mut Vec<u8>| {
+        let at = strings.len() as u64;
+        strings.extend_from_slice(s.as_bytes());
+        strings.push(0);
+        at
+    };
+    let (s_dll, s_second, s_mono_ns) = (
+        sid("Assembly-CSharp.dll", &mut strings),
+        sid("Second.dll", &mut strings),
+        sid("UnityEngine", &mut strings),
+    );
+    let (s_ns, s_player) = (sid("Game", &mut strings), sid("Player", &mut strings));
+    let (s_health, s_position) = (sid("health", &mut strings), sid("position", &mut strings));
+    let (s_get, s_add, s_mono) = (
+        sid("get_health", &mut strings),
+        sid("add_health", &mut strings),
+        sid("MonoBehaviour", &mut strings),
+    );
+
+    let literals = ["hello il2cpp", "world"];
+    let mut lits_data = Vec::new();
+    let mut lits = Vec::new();
+    for l in literals {
+        lits.extend_from_slice(&(l.len() as u32).to_le_bytes());
+        lits.extend_from_slice(&(lits_data.len() as u32).to_le_bytes());
+        lits_data.extend_from_slice(l.as_bytes());
+    }
+
+    // fields: name, typeIndex, [customAttributeIndex for v24.0], token
+    let mut fields = Vec::new();
+    for (name, ty, tok) in [
+        (s_health, 2u32, 0x0400_0001u32),
+        (s_position, 3, 0x0400_0002),
+    ] {
+        let mut r = vec![0u8; f_rec];
+        r[0..4].copy_from_slice(&(name as u32).to_le_bytes());
+        r[4..8].copy_from_slice(&ty.to_le_bytes());
+        r[f_tok..f_tok + 4].copy_from_slice(&tok.to_le_bytes());
+        fields.extend_from_slice(&r);
+    }
+
+    // methods: name, declaringType, returnType, parameterStart, [customAttributeIndex
+    // v24.0], genericContainerIndex, [methodIndex + invoker + delegateWrapper + rgctx x2
+    // <= v24.1], token, flags, iflags, slot, parameterCount
+    let mut methods = Vec::new();
+    for (mi, name, tok) in [
+        (0i32, s_get as u32, 0x0600_0001u32),
+        (1, s_add as u32, 0x0600_0002),
+    ] {
+        let mut r = vec![0xffu8; m_rec];
+        r[0..4].copy_from_slice(&name.to_le_bytes());
+        r[4..8].copy_from_slice(&0u32.to_le_bytes()); // declaringType
+        r[8..12].copy_from_slice(&2u32.to_le_bytes()); // returnType: int
+        r[12..16].copy_from_slice(&0xffff_ffffu32.to_le_bytes()); // parameterStart
+        if let Some(o) = m_midx {
+            r[o..o + 4].copy_from_slice(&mi.to_le_bytes());
+        }
+        r[m_tok..m_tok + 4].copy_from_slice(&tok.to_le_bytes());
+        methods.extend_from_slice(&r);
+    }
+
+    // typedefs: -1 by default, then the fields this code reads at the family offsets
+    let td_rec_build = |name: u64,
+                        ns: u64,
+                        parent: i32,
+                        fs: u32,
+                        fc: u32,
+                        ms: u32,
+                        mc: u32,
+                        tok: u32|
+     -> Vec<u8> {
+        let mut r = vec![0xffu8; td_rec];
+        r[0..4].copy_from_slice(&(name as u32).to_le_bytes());
+        r[4..8].copy_from_slice(&(ns as u32).to_le_bytes());
+        r[td_parent..td_parent + 4].copy_from_slice(&parent.to_le_bytes());
+        r[td_fs..td_fs + 4].copy_from_slice(&fs.to_le_bytes());
+        r[td_ms..td_ms + 4].copy_from_slice(&ms.to_le_bytes());
+        r[td_mc..td_mc + 2].copy_from_slice(&(mc as u16).to_le_bytes());
+        r[td_fc..td_fc + 2].copy_from_slice(&(fc as u16).to_le_bytes());
+        r[td_tok..td_tok + 4].copy_from_slice(&tok.to_le_bytes());
+        r.to_vec()
+    };
+    let mut tds = Vec::new();
+    tds.extend(td_rec_build(s_player, s_ns, 1, 0, 2, 0, 2, 0x0200_0001));
+    tds.extend(td_rec_build(s_mono, s_mono_ns, -1, 0, 0, 0, 0, 0x0200_0002));
+
+    // two images: the token check that tells v24.0 from v24.1 needs a second record
+    let mut images = Vec::new();
+    for (name, first, count) in [(s_dll, 0u32, 2u32), (s_second, 2, 0)] {
+        let mut r = vec![0xffu8; i_rec];
+        r[0..4].copy_from_slice(&(name as u32).to_le_bytes());
+        r[4..8].copy_from_slice(&0u32.to_le_bytes()); // assemblyIndex
+        r[8..12].copy_from_slice(&first.to_le_bytes()); // typeStart
+        r[12..16].copy_from_slice(&count.to_le_bytes()); // typeCount
+        r[16..20].copy_from_slice(&0u32.to_le_bytes()); // exportedTypeStart
+        r[20..24].copy_from_slice(&0u32.to_le_bytes()); // exportedTypeCount: 0 (breaks
+        // the v24.0-stride token read on a real v24.1 file)
+        r[24..28].copy_from_slice(&0xffff_ffffu32.to_le_bytes()); // entryPointIndex
+        r[28..32].copy_from_slice(&1u32.to_le_bytes()); // token
+        images.extend_from_slice(&r);
+    }
+
+    // header: the length itself is the subversion signal (248 / 272 / 264 / 256)
+    let pairs = match (ver, sub) {
+        (24, 0) => 30,
+        (24, 1) => 33,
+        (24, _) => 32,
+        _ => 31,
+    };
+    let mut md = vec![0u8; 8 + pairs * 8];
+    md[0..4].copy_from_slice(&0xFAB1_1BAFu32.to_le_bytes());
+    md[4..8].copy_from_slice(&ver.to_le_bytes());
+    let mut at = md.len();
+    let place = |data: &[u8], md: &mut Vec<u8>, at: &mut usize| -> usize {
+        md.resize(*at + data.len(), 0);
+        md[*at..*at + data.len()].copy_from_slice(data);
+        let start = *at;
+        *at += data.len().max(1);
+        start
+    };
+    let lits_at = place(&lits, &mut md, &mut at);
+    let ldata_at = place(&lits_data, &mut md, &mut at);
+    let strings_at = place(&strings, &mut md, &mut at);
+    let methods_at = place(&methods, &mut md, &mut at);
+    let fields_at = place(&fields, &mut md, &mut at);
+    let tds_at = place(&tds, &mut md, &mut at);
+    let images_at = place(&images, &mut md, &mut at);
+    // v24.2+ assembly records: 68 bytes through 24.3, 64 from 24.4 (the discriminator)
+    let asm_at = if ver == 24 {
+        let rec = if sub >= 4 { 64 } else { 68 };
+        let bytes = vec![0xffu8; rec * 2];
+        place(&bytes, &mut md, &mut at)
+    } else {
+        0
+    };
+    // usage lists/pairs (<= v24.5): one pair mapping usages slot 1 -> literal 0
+    let (lists_at, pairs_at) = if ver == 24 {
+        let mut lists = 0u32.to_le_bytes().to_vec(); // start: 0
+        lists.extend_from_slice(&1u32.to_le_bytes()); // count: 1
+        let mut pair = 1u32.to_le_bytes().to_vec(); // destinationIndex: 1
+        pair.extend_from_slice(&((5u32 << 29) | 0).to_le_bytes()); // kind 5, literal 0
+        (
+            place(&lists, &mut md, &mut at),
+            place(&pair, &mut md, &mut at),
+        )
+    } else {
+        (0, 0)
+    };
+    let mut set = |i: usize, off: usize, size: usize, md: &mut Vec<u8>| {
+        let o = 8 + i * 8;
+        md[o..o + 4].copy_from_slice(&(off as u32).to_le_bytes());
+        md[o + 4..o + 8].copy_from_slice(&(size as u32).to_le_bytes());
+    };
+    set(0, lits_at, lits.len(), &mut md);
+    set(1, ldata_at, lits_data.len(), &mut md);
+    set(2, strings_at, strings.len(), &mut md);
+    set(5, methods_at, methods.len(), &mut md);
+    set(11, fields_at, fields.len(), &mut md);
+    set(12, 0, 0, &mut md);
+    set(19, tds_at, tds.len(), &mut md);
+    let images_idx = if ver == 24 && sub <= 1 {
+        RGCTX_IMAGES
+    } else {
+        IMAGES
+    };
+    set(images_idx, images_at, images.len(), &mut md);
+    if ver == 24 {
+        // usage lists/pairs (<= v24.5) at the family's header indices
+        let (li, pi) = if sub <= 1 {
+            (RGCTX_USAGE_LISTS, RGCTX_USAGE_PAIRS)
+        } else {
+            (USAGE_LISTS, USAGE_PAIRS)
+        };
+        set(li, lists_at, 8, &mut md);
+        set(pi, pairs_at, 8, &mut md);
+        // assembly records (their size tells 24.4 apart) — only the v24.2+ header has the
+        // assemblies pair at 21 (v24.0/24.1 carry rgctx there and this code never reads them)
+        if sub >= 2 {
+            let size = (if sub >= 4 { 64 } else { 68 }) * 2;
+            set(ASSEMBLIES, asm_at, size, &mut md);
+        }
+    }
+    md
+}
+
+/// The flat dumped arm32 image for the pre-v38 families: the (count, table) pair of the
+/// flat method array (v24.0/24.1) and a code-gen module (v24.2+), two Thumb methods, the
+/// metadata registration with metadataUsages (pre-27), a literal slot, Unity version.
+fn arm32_dump_pre38() -> Vec<u8> {
+    let mut so = vec![0u8; 0x900];
+    let put = |so: &mut [u8], at: usize, b: &[u8]| {
+        so[at..at + b.len()].copy_from_slice(b);
+    };
+    put(&mut so, 0x100, b"Assembly-CSharp.dll\0");
+    put(&mut so, 0x120, b"2019.4.1f1\0");
+    put(&mut so, 0x140, b"Second.dll\0");
+    // the flat method array's (count, table) pair — before the module's (count, table)
+    // shape so the scan finds it first
+    put(&mut so, 0x1c0, &2u32.to_le_bytes());
+    put(&mut so, 0x1c4, &0x1d0u32.to_le_bytes());
+    put(&mut so, 0x1d0, &0x1001u32.to_le_bytes());
+    put(&mut so, 0x1d4, &0x1021u32.to_le_bytes());
+    // code-gen module (the v24.2+ path): name ptr, count, method table
+    put(&mut so, 0x200, &0x100u32.to_le_bytes());
+    put(&mut so, 0x204, &2u32.to_le_bytes());
+    put(&mut so, 0x208, &0x210u32.to_le_bytes());
+    put(&mut so, 0x210, &0x1001u32.to_le_bytes());
+    put(&mut so, 0x214, &0x1021u32.to_le_bytes());
+    // method bodies: Thumb LDR r0, [pc, #0] loading a pool word. Method 0's pool word
+    // points at the lazy literal slot (the v27+ pattern); method 1's at a metadataUsages
+    // slot (the pre-27 pattern: the slot is zero until the runtime resolves it)
+    so.resize(0x1080, 0);
+    put(&mut so, 0x1000, &[0x00, 0x48]); // LDR r0, [pc, #0] -> pool at 0x1004
+    put(&mut so, 0x1004, &0x500u32.to_le_bytes()); // pool word: metadata slot address
+    put(&mut so, 0x1008, &[0x00, 0xbf]); // nop
+    put(&mut so, 0x1020, &[0x00, 0x48]);
+    put(&mut so, 0x1024, &0x804u32.to_le_bytes()); // usages slot 1 = 0x800 + 1*4
+    // the literal slot: v27+ lazy pattern, kind 5 index 0
+    put(&mut so, 0x500, &(5u32 << 29 | 1).to_le_bytes());
+    // Il2CppMetadataRegistration: 16 4-byte slots; the anchor is slot 12 (td count 2).
+    // Slots 14/15: metadataUsagesCount / metadataUsages (pre-27)
+    let regs: [u32; 16] = {
+        let mut r = [0u32; 16];
+        r[6] = 4; // numTypes
+        r[7] = 0x400; // types ptr
+        r[10] = 2; // fieldOffsetsCount
+        r[11] = 0x520; // fieldOffsets ptr
+        r[12] = 2; // typeDefinitionsSizesCount (anchor)
+        r[13] = 0x600; // sizes ptr
+        r[14] = 8; // metadataUsagesCount
+        r[15] = 0x800; // metadataUsages ptr
+        r
+    };
+    for (i, v) in regs.iter().enumerate() {
+        put(&mut so, 0x300 + i * 4, &v.to_le_bytes());
+    }
+    // the usages array: zeroed slots (the runtime resolves them lazily)
+    // types array: Player (class), MonoBehaviour (class), int, int[]
+    for (i, at) in [0x410u32, 0x420, 0x430, 0x440].iter().enumerate() {
+        put(&mut so, 0x400 + i * 4, &at.to_le_bytes());
+    }
+    let ty = |so: &mut [u8], at: usize, data: u32, ty_: u32| {
+        put(so, at, &data.to_le_bytes());
+        put(so, at + 4, &(ty_ << 16).to_le_bytes());
+    };
+    ty(&mut so, 0x410, 0, 0x12); // CLASS Game.Player
+    ty(&mut so, 0x420, 1, 0x12); // CLASS UnityEngine.MonoBehaviour
+    ty(&mut so, 0x430, 0, 0x08); // int
+    ty(&mut so, 0x440, 0x448, 0x1d); // SZARRAY -> element at 0x448
+    ty(&mut so, 0x448, 0, 0x08); // int
+    put(&mut so, 0x520, &0x530u32.to_le_bytes());
+    put(&mut so, 0x524, &0u32.to_le_bytes());
+    put(&mut so, 0x530, &0x18u32.to_le_bytes());
+    put(&mut so, 0x534, &0x1cu32.to_le_bytes());
+    put(&mut so, 0x600, &0x610u32.to_le_bytes());
+    put(&mut so, 0x604, &0u32.to_le_bytes());
+    put(&mut so, 0x610, &0x20u32.to_le_bytes());
+    put(&mut so, 0x614, &0x20u32.to_le_bytes());
+    so
+}
+
+#[test]
+fn v240_flat_method_array_end_to_end() {
+    let g = Game::new(&build_meta_pre38(24, 0), arm32_dump_pre38(), None, false).unwrap();
+    assert_eq!(g.meta_ver, 24);
+    assert_eq!(g.meta_detail, "24.0");
+    assert_eq!(g.arch, Arch::Arm32);
+    // both method definitions resolved through the flat array (methodIndex, not tokens)
+    assert_eq!(g.methods.len(), 2);
+    assert_eq!(g.methods[0].name, "Game.Player::get_health");
+    assert_eq!(g.methods[0].addr, 0x1000);
+    assert_eq!(g.methods[1].name, "Game.Player::add_health");
+    assert_eq!(g.methods[1].addr, 0x1020);
+    assert!(g.methods.iter().all(|m| m.thumb));
+    assert_eq!(g.unity, Some(("2019.4.1f1".to_string(), false)));
+    assert_eq!(g.literals, vec!["hello il2cpp", "world"]);
+}
+
+#[test]
+fn v241_flat_method_array_end_to_end() {
+    let g = Game::new(&build_meta_pre38(24, 1), arm32_dump_pre38(), None, false).unwrap();
+    assert_eq!(g.meta_detail, "24.1");
+    assert_eq!(g.methods.len(), 2);
+    assert_eq!(g.methods[1].addr, 0x1020);
+}
+
+#[test]
+fn v242_module_methods_and_sub_detection() {
+    let g = Game::new(&build_meta_pre38(24, 2), arm32_dump_pre38(), None, false).unwrap();
+    assert_eq!(g.meta_detail, "24.2");
+    // v24.2+: the module table indexed by the method token
+    assert_eq!(g.methods.len(), 2);
+    assert_eq!(g.methods[0].name, "Game.Player::get_health");
+    assert_eq!(g.methods[0].addr, 0x1000);
+    assert_eq!(g.methods[1].name, "Game.Player::add_health");
+    assert_eq!(g.methods[1].addr, 0x1020);
+}
+
+#[test]
+fn v244_assembly_records_detected() {
+    // 64-byte assembly records (24.4+) instead of 68-byte (24.2/24.3): the sub flips
+    let g = Game::new(&build_meta_pre38(24, 4), arm32_dump_pre38(), None, false).unwrap();
+    assert_eq!(g.meta_detail, "24.4");
+    assert_eq!(g.methods.len(), 2);
+}
+
+#[test]
+fn v27_and_v29_parse_end_to_end() {
+    for ver in [27u32, 29] {
+        let g = Game::new(&build_meta_pre38(ver, 0), arm32_dump_pre38(), None, false)
+            .unwrap();
+        assert_eq!(g.meta_ver, ver);
+        assert_eq!(g.meta_detail, ver.to_string());
+        assert_eq!(g.methods.len(), 2, "v{ver} methods");
+        assert_eq!(g.methods[0].name, "Game.Player::get_health");
+        assert_eq!(g.methods[0].addr, 0x1000);
+        assert!(g.methods[1].thumb);
+    }
+}
+
+#[test]
+fn pre27_literals_through_usages_slots() {
+    // v24.2 code loads the usages slot's address; the slot is zero until the runtime
+    // resolves it, so the mapping comes from the metadata usage pairs
+    let g = Game::new(&build_meta_pre38(24, 2), arm32_dump_pre38(), None, false).unwrap();
+    assert_eq!(g.regs.as_ref().unwrap().metadata_usages, 0x800);
+    // method 1's pool word holds the usages slot 1 address (0x804) -> literal 0 via the pairs
+    let (lits, _) = g.scan(0x1020, 0x1028, true);
+    assert_eq!(lits, vec![(0x1020u64, 0usize)], "the usages map resolves the slot");
+    // and the v27+ lazy slot (method 0's pool word) still resolves directly
+    let (lits, _) = g.scan(0x1000, 0x1008, true);
+    assert_eq!(lits, vec![(0x1000u64, 0usize)]);
 }
 
 #[test]
@@ -547,3 +908,4 @@ fn flat_dump_picks_the_arch_with_methods() {
     assert_eq!(g.arch, Arch::Arm32);
     assert_eq!(g.methods.len(), 1);
 }
+

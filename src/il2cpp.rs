@@ -1,7 +1,8 @@
 //! Unity IL2CPP games: C# method names and addresses, string constants, and which method uses
 //! which string, read from `global-metadata.dat` + `libil2cpp.so` without decompiling everything.
-//! Checked against metadata v31 (Unity 2022.3+) and v39 (Unity 6); the binary side reads
-//! arm64-v8a and armeabi-v7a (ELF32), stripped or not, plus flat memory dumps of either.
+//! Metadata v24.0 through v31 (Unity 2017.1-2023.x, layouts verified against Il2CppDumper and
+//! Unity's own runtime headers) and v38+ (Unity 6); the binary side reads arm64-v8a and
+//! armeabi-v7a (ELF32), stripped or not, plus flat memory dumps of either.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -84,6 +85,8 @@ struct Sec {
 pub struct Regs {
     pub addr: u64,
     pub code_gen_modules: u64,
+    /// pre-v27: the metadataUsages slot array (0 when the version has none)
+    pub metadata_usages: u64,
     types: u64,
     num_types: u64,
     field_offsets: u64,
@@ -104,6 +107,8 @@ pub struct Game {
     pub methods: Vec<Method>,
     pub literals: Vec<String>,
     pub meta_ver: u32,
+    /// version detail as a string: "31", "24.2", "29"... (metadata_version is the plain int)
+    pub meta_detail: String,
     /// (version, estimated): from the .so's version string, or guessed from the metadata version
     pub unity: Option<(String, bool)>,
     /// set when a protection was detected (and handled, or reported as unreadable)
@@ -111,6 +116,9 @@ pub struct Game {
     pub regs: Option<Regs>,
     /// filled when the caller asked for a dump
     pub classes: Vec<ClassDef>,
+    /// pre-v27 binaries: metadataUsages[dest] slot address -> string-literal index (from
+    /// the metadata usage pairs; those games reference literals through these slots)
+    usages: HashMap<u64, usize>,
 }
 
 /// Pull `global-metadata.dat` and a `libil2cpp.so` of any ABI out of APKs, split APKs or
@@ -184,8 +192,9 @@ fn find<R: Read + Seek>(
     Ok(())
 }
 
-// metadata header sections (v31: offset+size pairs; v38+: offset+size+count triples).
-// The order is stable from v29 on; indices below match Il2CppDumper / LibCpp2IL.
+// metadata header sections (v24-v31: offset+size pairs; v38+: offset+size+count triples).
+// Pairs 0-19 (literals through typedefs) are identical for every version; the image and
+// assembly pairs move when the header carries rgctx entries (v24.0/v24.1 only).
 const LITERALS: usize = 0;
 const LITERAL_DATA: usize = 1;
 const STRINGS: usize = 2;
@@ -193,7 +202,16 @@ const METHODS: usize = 5;
 const FIELDS: usize = 11;
 const GENERIC_PARAMS: usize = 12;
 const TYPEDEFS: usize = 19;
+// fixed index of the images pair for every version that has no rgctx pair before it
 const IMAGES: usize = 20;
+const ASSEMBLIES: usize = 21;
+// v24.0/v24.1: rgctx(20) images(21) usage-lists(23) usage-pairs(24)
+// v24.2-v24.5:                 images(20) assemblies(21) usage-lists(22) usage-pairs(23)
+const RGCTX_IMAGES: usize = 21;
+const RGCTX_USAGE_LISTS: usize = 23;
+const RGCTX_USAGE_PAIRS: usize = 24;
+const USAGE_LISTS: usize = 22;
+const USAGE_PAIRS: usize = 23;
 
 /// A string-literal hit: (address, its index in the string table).
 pub type LitHit = (u64, usize);
@@ -202,7 +220,10 @@ pub type CallHit = (u64, u64);
 
 /// Record layout of the metadata tables. v38+ compresses table indices to 1/2/4 bytes
 /// (widths derived from the record sizes); v31 uses fixed 4-byte indices and its method
-/// record carries a returnParameterToken.
+/// record carries a returnParameterToken; v24-v29 differ in the fields each record carries
+/// (customAttributeIndex <= v24.0, rgctx/methodIndex <= v24.1, byrefTypeIndex <= v24.5,
+/// returnParameterToken >= v31) — one constructor per family, all offsets verified against
+/// Il2CppDumper's MetadataClass.cs [Version] attributes and Unity's own runtime headers.
 struct Layout {
     typedef_rec: usize,
     method_rec: usize,
@@ -210,6 +231,8 @@ struct Layout {
     image_rec: usize,
     td_parent: usize,
     td_element: Option<usize>,
+    /// byvalTypeIndex: the binary type-table index of the type itself (v24.0: +12, else +8)
+    td_byval: usize,
     td_field_start: usize,
     td_method_start: usize,
     td_method_count: usize,
@@ -218,6 +241,9 @@ struct Layout {
     td_token: usize,
     m_name: usize,
     m_token: usize,
+    /// v24.0/v24.1: the method record's methodIndex, an index into the flat
+    /// method-pointer array at the head of Il2CppCodeRegistration (gone in v24.2+)
+    m_method_index: Option<usize>,
     f_name: usize,
     f_type: usize,
     f_token: usize,
@@ -230,6 +256,12 @@ struct Layout {
     /// width of the image record's first-type-index / type-count fields
     i_first_w: usize,
     i_count_w: usize,
+    /// index of the images pair in the header (v24.0/v24.1: 21 — rgctx sits at 20)
+    images: usize,
+    /// metadataUsageLists/Pairs pair indices, present only <= v24.5 (pre-27 binaries
+    /// reference literals through the metadataUsages slots they describe)
+    usage_lists: Option<usize>,
+    usage_pairs: Option<usize>,
 }
 
 impl Layout {
@@ -252,6 +284,7 @@ impl Layout {
             image_rec: rec(IMAGES),
             td_parent: 8 + 2 * t,
             td_element: None, // removed in v35, before v38
+            td_byval: 8 + t,
             td_field_start: base + 4,
             td_method_start: base + 8,
             td_method_count: base + 36,
@@ -260,6 +293,7 @@ impl Layout {
             td_token: base + 56,
             m_name: 0,
             m_token: 12 + td + t + g,
+            m_method_index: None,
             f_name: 0,
             f_type: 4,
             f_token: 4 + t,
@@ -269,11 +303,16 @@ impl Layout {
             counts_from_header: true,
             i_first_w: td,
             i_count_w: td,
+            images: IMAGES,
+            usage_lists: None,
+            usage_pairs: None,
         })
     }
 
-    /// v31 (Unity 2022.3.16+): every index is int32; typedefs still have ElementTypeIndex
-    /// (an enum's underlying type), the method record adds returnParameterToken.
+    /// v31 (Unity 2022.3.34+/6000.0.10+): every index is int32; typedefs still have
+    /// ElementTypeIndex (an enum's underlying type), the method record adds
+    /// returnParameterToken. v27.0-v29.1 share the typedef and field records but carry
+    /// the shorter method record — see [`Layout::v27`].
     fn v31() -> Layout {
         Layout {
             typedef_rec: 88,
@@ -282,6 +321,7 @@ impl Layout {
             image_rec: 40,
             td_parent: 16,
             td_element: Some(20),
+            td_byval: 8,
             td_field_start: 32,
             td_method_start: 36,
             td_method_count: 64,
@@ -290,6 +330,7 @@ impl Layout {
             td_token: 84,
             m_name: 0,
             m_token: 24,
+            m_method_index: None,
             f_name: 0,
             f_type: 4,
             f_token: 8,
@@ -299,7 +340,80 @@ impl Layout {
             counts_from_header: false,
             i_first_w: 4,
             i_count_w: 4,
+            images: IMAGES,
+            usage_lists: None,
+            usage_pairs: None,
         }
+    }
+
+    /// v27.0-v29.1 (Unity 2020.2-2023.x): the typedef loses byrefTypeIndex (88 bytes, same
+    /// shape as v31), the method record has no returnParameterToken (32 bytes).
+    fn v27() -> Layout {
+        let mut l = Layout::v31();
+        l.method_rec = 32;
+        l.m_token = 20;
+        l
+    }
+
+    /// The v24 family. `sub`: 0 = v24.0 (Unity 2017.1-2018.2, customAttributeIndex in every
+    /// record, rgctx in typedef/method, 32-byte image records), 1 = v24.1 (2018.3-2019.1,
+    /// rgctx and methodIndex kept, customAttributeIndex gone), 2 = v24.2-24.3 (2019.1-2019.4,
+    /// rgctx gone, header's first section at 264), 4 = v24.4-24.5 (2019.4-2020.1; only the
+    /// assembly records differ from v24.2, which this code never reads).
+    /// Field/typedef offsets come from MetadataClass.cs: name(0) namespaceIndex(4), then
+    /// per-version fields, then flags/fieldStart/methodStart... then 8 ushorts, bitfield, token.
+    fn v24(sub: u8) -> Layout {
+        // byte offset of each field in the typedef record, given which fields are present
+        let (has_custom, has_rgctx) = (sub == 0, sub <= 1);
+        let mut l = Layout::v27();
+        l.method_rec = if sub == 0 { 56 } else if sub == 1 { 52 } else { 32 };
+        l.m_method_index = (sub <= 1).then_some(if sub == 0 { 24 } else { 20 });
+        l.m_token = if sub == 0 { 44 } else if sub == 1 { 40 } else { 20 };
+        l.f_token = if sub == 0 { 12 } else { 8 };
+        l.field_rec = if sub == 0 { 16 } else { 12 };
+        l.image_rec = if sub == 0 { 32 } else { 40 };
+        l.images = if sub <= 1 { RGCTX_IMAGES } else { IMAGES };
+        let usage = if sub <= 1 {
+            (Some(RGCTX_USAGE_LISTS), Some(RGCTX_USAGE_PAIRS))
+        } else {
+            (Some(USAGE_LISTS), Some(USAGE_PAIRS))
+        };
+        l.usage_lists = usage.0;
+        l.usage_pairs = usage.1;
+        // typedef: name(0) ns(4) [customAttributeIndex] byval byref declaring parent element
+        // [rgctxStart rgctxCount] genericContainer flags fieldStart methodStart ...
+        // (byrefTypeIndex is present in every v24, gone at v27)
+        let mut o = 8; // past name + namespaceIndex
+        if has_custom {
+            o += 4; // customAttributeIndex
+        }
+        l.td_byval = o;
+        o += 4;
+        o += 4; // byrefTypeIndex
+        o += 4; // declaringTypeIndex
+        l.td_parent = o;
+        o += 4;
+        l.td_element = Some(o);
+        o += 4;
+        if has_rgctx {
+            o += 8; // rgctxStartIndex + rgctxCount
+        }
+        o += 4; // genericContainerIndex
+        o += 4; // flags
+        l.td_field_start = o;
+        o += 4;
+        l.td_method_start = o;
+        // methodStart + eventStart propertyStart nestedTypesStart interfacesStart
+        // vtableStart interfaceOffsetsStart (7 x 4) then 8 ushorts (16), bitfield (4), token (4)
+        o += 7 * 4 + 16 + 4 + 4;
+        l.td_token = o - 4;
+        l.td_bitfield = o - 8;
+        // the 8 ushorts sit right before the bitfield: method_count, property_count,
+        // field_count, event_count, nested_count, vtable_count, interfaces_count, ...
+        l.td_method_count = o - 24;
+        l.td_field_count = o - 20;
+        l.typedef_rec = o;
+        l
     }
 }
 
@@ -307,6 +421,10 @@ impl Layout {
 struct Meta {
     md: Cow<'static, [u8]>,
     ver: u32,
+    /// v24 sub-family as the int part (0, 1, 2 for 24.2-24.3, 4 for 24.4-24.5); 0 otherwise
+    sub: u32,
+    /// "31", "24.2", "29"...: the version to show (metadata_version is the plain int)
+    detail: String,
     sec: Vec<(usize, usize, usize)>,
     lay: Layout,
     td_count: usize,
@@ -322,9 +440,9 @@ impl Meta {
             return Err("global-metadata.dat is not plain IL2CPP metadata (encrypted?)".into());
         }
         let ver = u(&md, 4, 4) as u32;
-        if ver != 31 && ver < 38 {
+        if !(24..=31).contains(&ver) && ver < 38 {
             return Err(format!(
-                "metadata v{ver}: only v31 (Unity 2022.3.16+) and v38+ (Unity 6) are supported so far"
+                "metadata v{ver}: only v24-v31 (Unity 2017.1-2023.x) and v38+ (Unity 6) are supported so far"
             ));
         }
         let (stride, triple) = if ver >= 38 {
@@ -340,26 +458,55 @@ impl Meta {
                 })
             })
             .collect();
-        let lay = if ver >= 38 {
-            Layout::v38(&sec, ver)?
+        // v24 subversion, exactly how Il2CppDumper tells the families apart: the header
+        // shape (the first section sits at 264 bytes for v24.2+, not with rgctx at 20)
+        // and, for v24.0/v24.1, image records read with the v24.0 stride have wrong tokens.
+        // v24.3/v24.5 differ from 24.2/24.4 only in assembly records this code never reads.
+        let (lay, sub) = if ver >= 38 {
+            (Layout::v38(&sec, ver)?, 0)
+        } else if ver == 24 {
+            if sec[LITERALS].0 == 264 {
+                let imgs = sec[IMAGES].1 / 40;
+                let asm = sec[ASSEMBLIES].1;
+                let sub = if asm / 68 < imgs { 4 } else { 2 };
+                (Layout::v24(sub as u8), sub)
+            } else {
+                let (imgs, at) = (sec[RGCTX_IMAGES].1 / 32, sec[RGCTX_IMAGES].0);
+                let v241 = (0..imgs).any(|k| u(&md, at + k * 32 + 28, 4) != 1);
+                let sub = if v241 { 1 } else { 0 };
+                (Layout::v24(sub as u8), sub)
+            }
+        } else if ver <= 29 {
+            (Layout::v27(), 0)
         } else {
-            Layout::v31()
+            (Layout::v31(), 0)
         };
+        let detail = if ver == 24 {
+            match sub {
+                0 => "24.0".into(),
+                1 => "24.1".into(),
+                2 => "24.2".into(),
+                _ => "24.4".into(),
+            }
+        } else {
+            ver.to_string()
+        };
+        let images = lay.images;
         // pair headers carry no counts: table sizes divide by the record sizes
         if !lay.counts_from_header {
-            for i in [LITERALS, TYPEDEFS, METHODS, FIELDS, IMAGES] {
+            for i in [LITERALS, TYPEDEFS, METHODS, FIELDS, images] {
                 let rec = match i {
                     TYPEDEFS => lay.typedef_rec,
                     METHODS => lay.method_rec,
                     FIELDS => lay.field_rec,
-                    IMAGES => lay.image_rec,
-                    _ => 8,
+                    LITERALS => 8,
+                    _ => lay.image_rec,
                 };
                 sec[i].2 = sec[i].1 / rec.max(1);
             }
         }
         let td_count = sec[TYPEDEFS].2;
-        let img_count = sec[IMAGES].2;
+        let img_count = sec[images].2;
         // the literal data blob: kept apart so a detected XOR key can patch just it
         let (ld, lsize) = (sec[LITERAL_DATA].0, sec[LITERAL_DATA].1);
         let mut blob = md.get(ld..ld + lsize).unwrap_or_default().to_vec();
@@ -391,6 +538,8 @@ impl Meta {
         Ok(Meta {
             md,
             ver,
+            sub,
+            detail,
             sec,
             lay,
             td_count,
@@ -496,14 +645,63 @@ fn xor_best(d: &[u8], min: f64) -> Option<(u8, f64)> {
     (best.0 != 0).then_some(best)
 }
 
-/// metadata version -> engine version range, for games whose .so has no version string
-/// (estimated: one metadata version spans several Unity releases; v31 covers 2022.3.16+
-/// through 6000.2, v38+ is Unity 6 / 6000.3+)
-fn unity_from_meta(ver: u32) -> Option<&'static str> {
-    Some(match ver {
-        31 => "2022.3.16+ / 2023.x / 6000.0-6000.2",
-        33 | 35 => "6000.3+",
-        38 | 39 => "6000.3+ / Unity 6",
+/// Pre-v27 literal-use mapping: the metadata's usage pairs say which metadataUsages slot
+/// (by destination index) holds which string literal (encoded source kind 5); the
+/// registration gives the slot array's address. Slot address -> literal index.
+fn usage_map(g: &Game, meta: &Meta) -> HashMap<u64, usize> {
+    let mut out = HashMap::new();
+    let Some(r) = g.regs.as_ref() else {
+        return out;
+    };
+    if r.metadata_usages == 0 {
+        return out;
+    }
+    let (Some(pl), Some(pp)) = (meta.lay.usage_lists, meta.lay.usage_pairs) else {
+        return out;
+    };
+    let (lists, pairs) = (&meta.sec[pl], &meta.sec[pp]);
+    let p = g.arch.ptr();
+    for l in 0..lists.1 / 8 {
+        let lo = lists.0 + l * 8;
+        let (start, count) = (
+            u(&meta.md, lo, 4) as usize,
+            u(&meta.md, lo + 4, 4) as usize,
+        );
+        for i in 0..count {
+            let k = start + i;
+            let po = pairs.0 + k * 8;
+            if po + 8 > pairs.0 + pairs.1 {
+                continue;
+            }
+            let (dest, enc) = (
+                u(&meta.md, po, 4),
+                u(&meta.md, po + 4, 4) as u32,
+            );
+            // pre-27 encoding: kind in bits 31..29, the index in the low 29 bits
+            if enc >> 29 == 5 {
+                out.insert(r.metadata_usages + dest * p, (enc & 0x1fff_ffff) as usize);
+            }
+        }
+    }
+    out
+}
+
+/// metadata version (+ v24 sub-family) -> engine version range, for games whose .so has
+/// no version string. One metadata version spans several Unity releases; the mapping is
+/// verified against Il2CppInspector's table, Il2CppDumper's support commits and the
+/// METADATA_VERSION constants of Unity's own runtime headers (2022.3.34 and 6000.0.10
+/// bumped v29 to v31; v38+ is Unity 6 / 6000.3+).
+fn unity_from_meta(ver: u32, sub: u32) -> Option<&'static str> {
+    Some(match (ver, sub) {
+        (24, 0) => "2017.1-2018.2",
+        (24, 1) => "2018.3-2019.1",
+        (24, 2) => "2019.1-2019.3",
+        (24, 4) => "2019.4-2020.1",
+        (27, _) => "2020.2-2021.1",
+        (29, _) => "2021.2-2023.x",
+        (31, _) => "2022.3.34+ / 2023.x / 6000.0",
+        (33, _) | (35, _) => "6000.1+",
+        (38, _) | (39, _) => "6000.3+ / Unity 6",
         _ => return None,
     })
 }
@@ -591,10 +789,12 @@ impl Game {
             methods: Vec::new(),
             literals: Vec::new(),
             meta_ver: meta.ver,
+            meta_detail: meta.detail.clone(),
             unity: None,
             protected: meta.protected.clone(),
             regs: None,
             classes: Vec::new(),
+            usages: HashMap::new(),
         };
         g_.relocs();
 
@@ -640,11 +840,32 @@ impl Game {
             }
         }
 
-        let (img, tds, ms) = (meta.sec[IMAGES], meta.sec[TYPEDEFS], meta.sec[METHODS]);
+        let (img, tds, ms) = (
+            meta.sec[meta.lay.images],
+            meta.sec[TYPEDEFS],
+            meta.sec[METHODS],
+        );
         let lay = &meta.lay;
         let p = arch.ptr();
         let mut methods = Vec::new();
         let mut modules: Vec<u64> = Vec::new();
+        // v24.0/v24.1: one flat method-pointer array for every definition, no modules
+        let flat_table = lay.m_method_index.and_then(|_| {
+            let total: usize = (0..meta.td_count)
+                .map(|t| {
+                    let o = tds.0 + t * lay.typedef_rec;
+                    u(&meta.md, o + lay.td_method_count, 2) as usize
+                })
+                .sum();
+            let t = g_.find_flat_methods(total);
+            if t.is_none() {
+                crate::note!(
+                    "v{}: the flat method-pointer array was not found; method addresses are missing",
+                    meta.detail
+                );
+            }
+            t
+        });
         for k in 0..meta.img_count {
             let o = img.0 + k * lay.image_rec;
             let image = meta.s(u(&meta.md, o, 4));
@@ -652,16 +873,42 @@ impl Game {
                 u(&meta.md, o + lay.i_first, lay.i_first_w),
                 u(&meta.md, o + lay.i_count, lay.i_count_w),
             );
-            let Some(module) = by_name.get(&image).and_then(|a| refs.get(a)).and_then(|v| {
-                v.iter()
-                    .copied()
-                    .find(|&m| (1..1 << 20).contains(&g_.read(m + p)))
-            }) else {
-                continue;
+            // how a method of this image resolves to its address: v24.0/24.1 point into
+            // the flat array through the method record's own methodIndex; v24.2+ index the
+            // image's code-gen module table by the method token
+            let module = if flat_table.is_some() {
+                None
+            } else {
+                by_name.get(&image).and_then(|a| refs.get(a)).and_then(|v| {
+                    v.iter()
+                        .copied()
+                        .find(|&m| (1..1 << 20).contains(&g_.read(m + p)))
+                })
             };
-            modules.push(module);
-            let (n, table) = (g_.read(module + p), g_.read(module + 2 * p));
-            for ty in first..first + count {
+            if module.is_none() && flat_table.is_none() {
+                continue;
+            }
+            let (n, table) = match module {
+                Some(m) => {
+                    modules.push(m);
+                    (g_.read(m + p), g_.read(m + 2 * p))
+                }
+                None => (0, flat_table.unwrap()),
+            };
+            // image k owns typedefs [first, first+count): clamp to what exists — a runtime
+            // patch or a corrupt header can claim ranges far past the table
+            let end = first.saturating_add(count).min(meta.td_count as u64);
+            if first >= meta.td_count as u64 || first + count > meta.td_count as u64 {
+                crate::note!(
+                    "metadata: image {image:?} claims typedefs [{first}, {}) but only {} exist (clamped)",
+                    first + count,
+                    meta.td_count
+                );
+                if first >= meta.td_count as u64 {
+                    continue;
+                }
+            }
+            for ty in first..end {
                 let o = tds.0 + ty as usize * lay.typedef_rec;
                 let (name, ns) = (meta.s(u(&meta.md, o, 4)), meta.s(u(&meta.md, o + 4, 4)));
                 let (mstart, mcount) = (
@@ -676,12 +923,22 @@ impl Game {
                 };
                 for m in mstart..mstart + mcount {
                     let mo = ms.0 + m as usize * lay.method_rec;
-                    let token = u(&meta.md, mo + lay.m_token, 4);
-                    let idx = (token & 0xff_ffff).wrapping_sub(1);
-                    if idx >= n {
-                        continue;
-                    }
-                    let raw = g_.read(table + idx * p);
+                    // v24.0/v24.1: the record's own methodIndex into the flat array
+                    // (-1: no code); v24.2+: the method token (minus 1) into the module table
+                    let raw = if let Some(off) = lay.m_method_index {
+                        let idx = u(&meta.md, mo + off, 4) as u32 as i32;
+                        if idx < 0 {
+                            continue;
+                        }
+                        g_.read(table + idx as u64 * p)
+                    } else {
+                        let token = u(&meta.md, mo + lay.m_token, 4);
+                        let idx = (token & 0xff_ffff).wrapping_sub(1);
+                        if idx >= n {
+                            continue;
+                        }
+                        g_.read(table + idx * p)
+                    };
                     if raw != 0 {
                         // arm32 method pointers carry the Thumb bit; clear it, remember it
                         let thumb = arch == Arch::Arm32 && raw & 1 == 1;
@@ -708,10 +965,19 @@ impl Game {
         g_.unity = g_
             .unity_string()
             .map(|v| (v.to_string(), false))
-            .or_else(|| unity_from_meta(meta.ver).map(|v| (v.to_string(), true)));
+            .or_else(|| {
+                unity_from_meta(meta.ver, meta.sub).map(|v| (v.to_string(), true))
+            });
 
+        // pre-v27 games reference literals through metadataUsages slots: the registration
+        // (for the slot array's address) and the metadata's usage pairs give the mapping
+        if dump || meta.ver < 27 {
+            g_.regs = g_.find_regs(meta.td_count, &modules, meta.ver < 27);
+        }
+        if meta.ver < 27 {
+            g_.usages = usage_map(&g_, meta);
+        }
         if dump {
-            g_.regs = g_.find_regs(meta.td_count, &modules);
             g_.classes = dump_classes(&g_, meta);
         }
         Ok(g_)
@@ -777,7 +1043,8 @@ impl Game {
     /// holding the type-definition count, followed by the sizes array and preceded by the
     /// field-offsets and types arrays (all native slots). The code-gen module array —
     /// the tail of Il2CppCodeRegistration — is the run of pointers to known modules.
-    fn find_regs(&self, td_count: usize, modules: &[u64]) -> Option<Regs> {
+    /// `want_usages` (pre-v27): also read the metadataUsages slot array that follows.
+    fn find_regs(&self, td_count: usize, modules: &[u64], want_usages: bool) -> Option<Regs> {
         let p = self.arch.ptr();
         let mut x = None;
         'scan: for sc in self.data_secs() {
@@ -826,11 +1093,19 @@ impl Game {
         let mut regs = Regs {
             addr: at - 12 * p,
             code_gen_modules: 0,
+            metadata_usages: 0,
             types,
             num_types,
             field_offsets,
             sizes,
         };
+        // pre-v27: metadataUsagesCount / metadataUsages follow the sizes array in the struct
+        if want_usages {
+            let (c, m) = (self.read(at + 2 * p), self.read(at + 3 * p));
+            if c > 0 && c < 0x100_0000 && self.off(m).is_some() {
+                regs.metadata_usages = m;
+            }
+        }
         // codeGenModules: a run of slots pointing at the modules we resolved
         let known: std::collections::HashSet<u64> = modules.iter().copied().collect();
         let p = p as usize;
@@ -862,6 +1137,72 @@ impl Game {
             regs.code_gen_modules = best.1;
         }
         Some(regs)
+    }
+
+    /// v24.0/v24.1 games have no per-assembly code modules: Il2CppCodeRegistration starts
+    /// with (methodPointerCount, methodPointers) — one flat array for every method
+    /// definition, and each method record carries its index into it. Found by the count /
+    /// table pair (the count is the total number of method definitions), else — a stripped
+    /// dump may lose the count slot — by the longest run of code pointers.
+    fn find_flat_methods(&self, total: usize) -> Option<u64> {
+        if total == 0 {
+            return None;
+        }
+        let p = self.arch.ptr() as usize;
+        let code_ptr = |v: u64| {
+            v != 0
+                && self.off(v).is_some()
+                && (self.flat
+                    || self
+                        .secs
+                        .iter()
+                        .any(|s| s.flags & 4 != 0 && (s.addr..s.addr + s.size).contains(&v)))
+        };
+        let reads_code = |table: u64, total: usize| {
+            (0..total).all(|k| {
+                let v = self.read(table + k as u64 * p as u64);
+                v == 0 || code_ptr(v)
+            })
+        };
+        for sc in self.data_secs() {
+            let d = self
+                .so
+                .get(sc.off as usize..(sc.off + sc.size) as usize)
+                .unwrap_or_default();
+            for o in (0..d.len().saturating_sub(2 * p - 1)).step_by(p) {
+                let (count, ptr) = (u(d, o, p), u(d, o + p, p));
+                if count == total as u64 && code_ptr(ptr) && reads_code(ptr, total) {
+                    return Some(ptr);
+                }
+            }
+        }
+        // fallback: the longest run of code pointers (or zeros between them)
+        let mut best = (0usize, 0u64);
+        for sc in self.data_secs() {
+            let d = self
+                .so
+                .get(sc.off as usize..(sc.off + sc.size) as usize)
+                .unwrap_or_default();
+            let (mut run, mut start) = (0usize, 0u64);
+            for o in (0..d.len().saturating_sub(p - 1)).step_by(p) {
+                let v = u(d, o, p);
+                if v == 0 || code_ptr(v) {
+                    if run == 0 {
+                        start = sc.addr + o as u64;
+                    }
+                    run += 1;
+                } else {
+                    if run > best.0 {
+                        best = (run, start);
+                    }
+                    run = 0;
+                }
+            }
+            if run > best.0 {
+                best = (run, start);
+            }
+        }
+        (best.0 >= total).then_some(best.1)
     }
 
     fn relocs(&mut self) {
@@ -924,6 +1265,20 @@ impl Game {
         Some((&self.methods[first], i - first))
     }
 
+    /// The literal a metadata slot holds: v27+ slots start as the lazy
+    /// (kind<<29)|(index<<1)|1 pattern; pre-27 games reference literals through the
+    /// metadataUsages slots, mapped from the metadata's usage pairs instead.
+    fn lit_slot(&self, slot: u64) -> Option<usize> {
+        literal_index(self.read(slot))
+            .filter(|&k| k < self.literals.len())
+            .or_else(|| {
+                self.usages
+                    .get(&slot)
+                    .copied()
+                    .filter(|&k| k < self.literals.len())
+            })
+    }
+
     /// String literals and direct calls in `[from, to)`. On arm32 the mode (ARM/Thumb)
     /// of the calling method must be passed; arm64 ignores it.
     pub fn scan(&self, from: u64, to: u64, thumb: bool) -> (Vec<LitHit>, Vec<CallHit>) {
@@ -966,8 +1321,7 @@ impl Game {
                 let at = page + ((ld as u64 >> 10) & 0xfff) * 8;
                 // a GOT entry holding the slot's address, or the slot itself
                 let slot = self.rel.get(&at).copied().unwrap_or(at);
-                if let Some(k) = literal_index(self.read(slot)).filter(|&k| k < self.literals.len())
-                {
+                if let Some(k) = self.lit_slot(slot) {
                     lits.push((pc, k));
                 }
             } else if x & 0xfc00_0000 == 0x9400_0000 {
@@ -996,8 +1350,7 @@ impl Game {
                     ((pc + 8) & !3).wrapping_sub(imm as u64)
                 };
                 let slot = self.read(at);
-                if let Some(k) = literal_index(self.read(slot)).filter(|&k| k < self.literals.len())
-                {
+                if let Some(k) = self.lit_slot(slot) {
                     lits.push((pc, k));
                 }
             } else if x & 0x0fe0_0000 == 0x0300_0000 {
@@ -1079,8 +1432,7 @@ impl Game {
                 // LDR rD, [pc, #imm8*4]: the pool word holds the metadata slot's address
                 let at = ((pc + 4) & !3) + (x & 0xff) as u64 * 4;
                 let slot = self.read(at);
-                if let Some(k) = literal_index(self.read(slot)).filter(|&k| k < self.literals.len())
-                {
+                if let Some(k) = self.lit_slot(slot) {
                     lits.push((pc, k));
                 }
             }
@@ -1393,7 +1745,7 @@ fn dump_classes(g: &Game, meta: &Meta) -> Vec<ClassDef> {
     // image k owns typedefs [first, first+count)
     let images: Vec<(String, u64, u64)> = (0..meta.img_count)
         .map(|k| {
-            let o = sec[IMAGES].0 + k * lay.image_rec;
+            let o = sec[lay.images].0 + k * lay.image_rec;
             (
                 s(u(md, o, 4)),
                 u(md, o + lay.i_first, lay.i_first_w),

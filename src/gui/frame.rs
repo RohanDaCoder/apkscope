@@ -142,7 +142,7 @@ impl eframe::App for App {
                             self.cli_report("Install", vec!["install".into(), path.clone()]);
                         }
                         ui.separator();
-                        if ui.button("Unity IL2CPP").on_hover_text("Unity games: C# methods with their native addresses (arm64 and armv7, metadata v31 and v38+)").clicked() {
+                        if ui.button("Unity IL2CPP").on_hover_text("Unity games: C# methods with their native addresses (arm64 and armv7, metadata v24.0-v31 and v38+)").clicked() {
                             ui.close_menu();
                             self.cli_report("IL2CPP", vec!["il2cpp".into(), path.clone()]);
                         }

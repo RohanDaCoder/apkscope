@@ -192,6 +192,7 @@ fn dump(g: &crate::il2cpp::Game) -> Result<(), String> {
     if cli::out_opts().json {
         let doc = json!({
             "metadata_version": g.meta_ver,
+            "metadata_version_detail": g.meta_detail,
             "unity": unity,
             "unity_estimated": est,
             "arch": g.arch.name(),
@@ -228,7 +229,7 @@ fn dump(g: &crate::il2cpp::Game) -> Result<(), String> {
     }
     let mut out = vec![format!(
         "// metadata v{}, unity {unity}{} ({}{}), {}",
-        g.meta_ver,
+        g.meta_detail,
         if est {
             " (estimated from the metadata version)"
         } else {

@@ -522,15 +522,18 @@ Nothing is signed unless you call `sign`. Fallible functions return `apkscope_co
 - `dump` needs a rooted device. Some protectors crash when Frida spawns the app: start it normally
   and use `--attach`. Script capture needs an engine that exports `evalString`, and isn't verified on
   a real game yet (an x86 emulator can't hook ARM-only engines).
-- `il2cpp` reads arm64 and armv7 (armeabi-v7a) builds, metadata v31 (Unity 2022.3.16+) and v38+
-  (Unity 6); other versions fail with a clear error. armv7 method addresses have the Thumb bit
-  cleared (`thumb` in JSON output marks the rest). Stripped binaries work: the code-gen modules
-  and the metadata registration are located by signature, and memory dumps of libil2cpp (no ELF
-  headers, addresses become file offsets) load through `--so`. Single-byte-XOR'd metadata or
-  literal data is detected and decoded; stronger ciphers are reported, not cracked. The Unity
-  version falls back to an estimate from the metadata version when the .so string is stripped.
-  `--field`/`--type` offsets come from the binary's field-offset tables when found, else they read
-  as `type#N`/null. Generic instantiations print with up to four type arguments.
+- `il2cpp` reads arm64 and armv7 (armeabi-v7a) builds, metadata v24.0 through v31 (Unity
+  2017.1-2023.x, the record layouts of each 24.x/27/29 family verified against Il2CppDumper and
+  Unity's runtime headers) and v38+ (Unity 6); other versions fail with a clear error. armv7
+  method addresses have the Thumb bit cleared (`thumb` in JSON output marks the rest). v24.0/
+  v24.1 games resolve methods through the flat method-pointer array, v24.2+ through the per-image
+  code-gen modules, both located by signature in stripped binaries, and pre-v27 string-literal
+  uses are mapped through the metadataUsages slots the runtime would fill. Memory dumps of
+  libil2cpp (no ELF headers, addresses become file offsets) load through `--so`. Single-byte-XOR'd
+  metadata or literal data is detected and decoded; stronger ciphers are reported, not cracked.
+  The Unity version falls back to an estimate from the metadata version when the .so string is
+  stripped. `--field`/`--type` offsets come from the binary's field-offset tables when found, else
+  they read as `type#N`/null. Generic instantiations print with up to four type arguments.
 - The `http` Frida preset hooks OkHttp 3/4 by its public class names and the platform's
   HttpURLConnection; an OkHttp renamed by R8, Cronet or a native HTTP stack are not seen (the
   preset logs what it hooked). It is checked for syntax, not yet on a device. `frida-server` names
