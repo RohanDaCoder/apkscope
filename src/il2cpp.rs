@@ -176,12 +176,6 @@ pub fn load(paths: &[String], abi: Option<&str>, dump: bool) -> Result<Game, Str
 }
 
 /// Raw pair input: a `libil2cpp.so` (or a memory dump of one) plus a `global-metadata.dat`.
-pub fn load_raw(so_path: &str, meta_path: &str, dump: bool) -> Result<Game, String> {
-    let meta = std::fs::read(meta_path).map_err(|e| format!("{meta_path}: {e}"))?;
-    let so = std::fs::read(so_path).map_err(|e| format!("{so_path}: {e}"))?;
-    Game::new(&meta, so, None, dump)
-}
-
 /// One memory-dump fragment: the address it was captured at and its bytes.
 pub struct Segment {
     pub base: u64,
@@ -321,7 +315,7 @@ pub fn rebuild_elf(arch: Arch, base_low: u64, segs: &[Segment], out: &str) -> Re
     // headers, then the fragment data (aligned), then shstrtab + section headers
     let mut names = String::from("\0");
     let mut name_at = Vec::new();
-    for (i, s) in segs.iter().enumerate() {
+    for i in 0..segs.len() {
         name_at.push(names.len());
         names.push_str(&format!(".seg{i}\0"));
     }
