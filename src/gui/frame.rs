@@ -142,9 +142,13 @@ impl eframe::App for App {
                             self.cli_report("Install", vec!["install".into(), path.clone()]);
                         }
                         ui.separator();
-                        if ui.button("Unity IL2CPP").on_hover_text("Unity games: C# methods with their native addresses").clicked() {
+                        if ui.button("Unity IL2CPP").on_hover_text("Unity games: C# methods with their native addresses (arm64 and armv7, metadata v31 and v38+)").clicked() {
                             ui.close_menu();
                             self.cli_report("IL2CPP", vec!["il2cpp".into(), path.clone()]);
+                        }
+                        if ui.button("Unity IL2CPP dump").on_hover_text("Unity games: classes with field names, types and offsets (dump.cs style), found by signature even in stripped binaries").clicked() {
+                            ui.close_menu();
+                            self.cli_report("IL2CPP dump", vec!["il2cpp".into(), path.clone(), "--dump".into()]);
                         }
                         if ui.button("Flutter").on_hover_text("Flutter apps: Dart version, libraries, hosts, routes and model fields").clicked() {
                             ui.close_menu();

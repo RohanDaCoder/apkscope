@@ -197,7 +197,10 @@ Reverse engineering (Class = a.b.C, member = a.b.C#field or a.b.C#method()):
   apkscope dump      <apk|package> <out-dir>     run the app under Frida, save the DEX it unpacked and the
                                                  scripts it decrypted (--wait S, --scripts-for S, --attach, --device ID)
   apkscope il2cpp    <apk|xapk>... [--uses TEXT] [--method NAME]   Unity games: C# methods + addresses,
-                                                 which method uses a string, strings/calls in a method
+                                                 which method uses a string, strings/calls in a method;
+                                                 [--dump] [--field NAME] [--literals] [--aob] [--abi NAME];
+                                                 --so libil2cpp.so --metadata global-metadata.dat for raw
+                                                 or dumped files; arm64 and armv7 (ELF32), metadata v31+
   apkscope flutter   <apk> [--abi NAME] [--api] [--strings]   Flutter apps: Dart snapshot version, native libs,
                                                  recovered Dart library tree; --api lists hosts/routes/model
                                                  fields; --strings dumps libapp.so strings
@@ -700,15 +703,39 @@ pub struct DumpArgs {
 
 #[derive(Args)]
 pub struct Il2cppArgs {
-    /// input APK / XAPK (one or more)
+    /// input APK / XAPK (one or more), or --so/--metadata for raw files
     #[arg(num_args = 0..)]
     pub inputs: Vec<String>,
+    /// raw libil2cpp.so (or a memory dump of one) instead of APK inputs
+    #[arg(long, value_name = "FILE")]
+    pub so: Option<String>,
+    /// raw global-metadata.dat instead of APK inputs
+    #[arg(long, value_name = "FILE")]
+    pub metadata: Option<String>,
+    /// read this ABI's split (default: arm64-v8a, else armeabi-v7a, else the first found)
+    #[arg(long, value_name = "NAME")]
+    pub abi: Option<String>,
     /// methods that use a string containing this
     #[arg(long, value_name = "TEXT")]
     pub uses: Option<String>,
     /// strings and calls inside methods whose name contains this
     #[arg(long, value_name = "NAME")]
     pub method: Option<String>,
+    /// dump classes with field names, types and offsets (dump.cs style; --json makes it one machine-readable document)
+    #[arg(long)]
+    pub dump: bool,
+    /// find fields and classes whose name contains this (returns class, offset, type)
+    #[arg(long, value_name = "NAME")]
+    pub field: Option<String>,
+    /// find fields whose type name contains this
+    #[arg(long = "type", value_name = "NAME")]
+    pub type_: Option<String>,
+    /// dump the string-literal table (single-byte-XOR'd data is decoded and reported)
+    #[arg(long)]
+    pub literals: bool,
+    /// export an array-of-bytes scan signature per method (immediates and relocated words masked); optional length in bytes
+    #[arg(long, value_name = "LEN", num_args = 0..=1, default_missing_value = "32")]
+    pub aob: Option<usize>,
 }
 
 #[derive(Args)]

@@ -190,6 +190,36 @@ fn il2cpp() {
         ],
         |c| assert!(matches!(c, Cmd::Il2cpp(_))),
     );
+    parses_as(
+        &[
+            "il2cpp",
+            "--so",
+            "libil2cpp.so",
+            "--metadata",
+            "global-metadata.dat",
+            "--dump",
+            "--abi",
+            "armeabi-v7a",
+        ],
+        |c| assert!(matches!(c, Cmd::Il2cpp(_))),
+    );
+    parses_as(
+        &[
+            "il2cpp",
+            "a.apk",
+            "--field",
+            "health",
+            "--type",
+            "float",
+            "--literals",
+            "--aob",
+            "64",
+        ],
+        |c| assert!(matches!(c, Cmd::Il2cpp(_))),
+    );
+    parses_as(&["il2cpp", "a.apk", "--aob"], |c| {
+        assert!(matches!(c, Cmd::Il2cpp(_)))
+    });
 }
 
 #[test]

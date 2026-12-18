@@ -1,22 +1,88 @@
-//! Unity (il2cpp) command.
+//! Unity (il2cpp) command: methods, strings, calls, a dump.cs-style class dump,
+//! field search, the literal table and AOB signatures.
 
 use crate::cli::{self, Il2cppArgs};
 use crate::session;
+use serde_json::json;
 
 pub fn il2cpp(a: &Il2cppArgs) -> Result<(), String> {
-    if a.inputs.is_empty() {
-        return Err("usage: apkscope il2cpp <apk|xapk>... [--uses TEXT] [--method NAME]".into());
+    // the field/type search reads the same class dump
+    let dump = a.dump || a.field.is_some() || a.type_.is_some();
+    if (a.so.is_some() || a.metadata.is_some()) && a.inputs.is_empty() {
+        let (so, md) = (a.so.as_deref(), a.metadata.as_deref());
+        return match (so, md) {
+            (Some(s), Some(m)) => run(a, crate::il2cpp::load_raw(s, m, dump)?),
+            (Some(_), None) => Err("--so also needs --metadata (the raw file-pair input)".into()),
+            _ => Err("--metadata also needs --so (the raw file-pair input)".into()),
+        };
     }
-    let g = crate::il2cpp::load(&a.inputs)?;
+    if a.inputs.is_empty() {
+        return Err(
+            "usage: apkscope il2cpp <apk|xapk>... [--uses TEXT] [--method NAME] [--dump] \
+             [--field NAME] [--literals] [--aob [LEN]] [--abi NAME] \
+             or: apkscope il2cpp --so libil2cpp.so --metadata global-metadata.dat"
+                .into(),
+        );
+    }
+    run(a, crate::il2cpp::load(&a.inputs, a.abi.as_deref(), dump)?)
+}
+
+fn run(a: &Il2cppArgs, g: crate::il2cpp::Game) -> Result<(), String> {
+    if a.dump {
+        return dump(&g);
+    }
+    if a.field.is_some() || a.type_.is_some() {
+        return search(&g, a.field.as_deref(), a.type_.as_deref());
+    }
+    if a.literals {
+        return emit(
+            g.literals
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    (
+                        format!("#{i}  {}", session::json_str(s)),
+                        json!({"index": i, "value": s}),
+                    )
+                })
+                .collect(),
+        );
+    }
+    if let Some(len) = a.aob {
+        let mut rows = Vec::new();
+        for m in &g.methods {
+            if let Some(pattern) = g.aob(m, len) {
+                rows.push((
+                    format!("0x{:x}  {}  {}  {pattern}", m.addr, m.image, m.name),
+                    json!({
+                        "addr": format!("0x{:x}", m.addr),
+                        "image": m.image,
+                        "method": m.name,
+                        "thumb": m.thumb,
+                        "aob": pattern,
+                    }),
+                ));
+            }
+        }
+        return emit(rows);
+    }
     let name = |addr: u64| match g.method_at(addr) {
-        Some((m, 0)) => format!("0x{:x}  {}  {}", m.addr, m.image, m.name),
+        Some((m, 0)) => format!(
+            "0x{:x}  {}  {}{}",
+            m.addr,
+            m.image,
+            m.name,
+            if m.thumb { "  [thumb]" } else { "" }
+        ),
         Some((m, n)) => format!(
-            "0x{:x}  {}  {}  (+{n} share this code)",
-            m.addr, m.image, m.name
+            "0x{:x}  {}  {}{}  (+{n} share this code)",
+            m.addr,
+            m.image,
+            m.name,
+            if m.thumb { "  [thumb]" } else { "" }
         ),
         None => format!("0x{addr:x}  ?"),
     };
-    let mut out = Vec::new();
     if let Some(text) = &a.uses {
         let mut hits: std::collections::BTreeMap<usize, std::collections::BTreeSet<u64>> =
             Default::default();
@@ -27,31 +93,251 @@ pub fn il2cpp(a: &Il2cppArgs) -> Result<(), String> {
                     .insert(g.method_at(pc).map_or(pc, |(m, _)| m.addr));
             }
         }
+        let mut rows = Vec::new();
         for (k, at) in hits {
-            out.push(session::json_str(&g.literals[k]));
-            out.extend(at.into_iter().map(|a| format!("  {}", name(a))));
+            rows.push((
+                session::json_str(&g.literals[k]),
+                json!({"index": k, "value": g.literals[k]}),
+            ));
+            for a in at {
+                let line = name(a);
+                rows.push((line.clone(), json!({"method": line})));
+            }
         }
-    } else if let Some(f) = &a.method {
+        return emit(rows);
+    }
+    if let Some(f) = &a.method {
+        let mut rows = Vec::new();
         for m in g.methods.iter().filter(|m| m.name.contains(f)) {
-            out.push(format!("{}  {}  0x{:x}", m.image, m.name, m.addr));
-            let (lits, calls) = g.scan(m.addr, g.end_of(m.addr));
-            out.extend(lits.iter().map(|&(pc, k)| {
-                format!("  0x{pc:x}  string  {}", session::json_str(&g.literals[k]))
-            }));
-            // direct calls to known method starts; shared bodies show one of the names
-            out.extend(
-                calls
-                    .iter()
-                    .filter(|&&(_, t)| g.method_at(t).is_some_and(|(c, _)| c.addr == t))
-                    .map(|&(pc, t)| format!("  0x{pc:x}  call    {}", name(t))),
+            let head = format!(
+                "{}  {}  0x{:x}{}",
+                m.image,
+                m.name,
+                m.addr,
+                if m.thumb { "  [thumb]" } else { "" }
             );
+            let (lits, calls) = g.scan(m.addr, g.end_of(m.addr), m.thumb);
+            rows.push((
+                head.clone(),
+                json!({"image": m.image, "method": m.name, "addr": format!("0x{:x}", m.addr), "thumb": m.thumb}),
+            ));
+            for (pc, k) in lits {
+                let line = format!("  0x{pc:x}  string  {}", session::json_str(&g.literals[k]));
+                rows.push((
+                    line.clone(),
+                    json!({"addr": format!("0x{pc:x}"), "string": g.literals[k]}),
+                ));
+            }
+            // direct calls to known method starts; shared bodies show one of the names
+            for (pc, t) in calls {
+                if g.method_at(t).is_some_and(|(c, _)| c.addr == t) {
+                    let line = format!("  0x{pc:x}  call    {}", name(t));
+                    rows.push((
+                        line.clone(),
+                        json!({"addr": format!("0x{pc:x}"), "call": name(t)}),
+                    ));
+                }
+            }
         }
-    } else {
-        out = g
-            .methods
+        return emit(rows);
+    }
+    // default: every method with its address
+    emit(
+        g.methods
             .iter()
-            .map(|m| format!("0x{:x}  {}  {}", m.addr, m.image, m.name))
+            .map(|m| {
+                (
+                    format!(
+                        "0x{:x}  {}  {}{}",
+                        m.addr,
+                        m.image,
+                        m.name,
+                        if m.thumb { "  [thumb]" } else { "" }
+                    ),
+                    json!({
+                        "addr": format!("0x{:x}", m.addr),
+                        "image": m.image,
+                        "method": m.name,
+                        "thumb": m.thumb,
+                    }),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Lines + JSON rows in one: `--json` turns the rows into an array, text prints the lines
+/// (both respect `--offset/--limit`).
+fn emit(rows: Vec<(String, serde_json::Value)>) -> Result<(), String> {
+    if cli::out_opts().json {
+        let o = cli::out_opts();
+        let page: Vec<serde_json::Value> = rows
+            .iter()
+            .skip(o.offset)
+            .take(o.limit)
+            .map(|(_, v)| v.clone())
             .collect();
+        if page.len() < rows.len() {
+            crate::note!("{} of {} shown (--offset/--limit)", page.len(), rows.len());
+        }
+        return cli::emit(&format!("{}\n", serde_json::Value::Array(page)));
+    }
+    cli::emit_list(&rows.into_iter().map(|(l, _)| l).collect::<Vec<_>>())
+}
+
+/// The dump.cs-style class dump: text by default, one machine-readable JSON document
+/// with `--json`.
+fn dump(g: &crate::il2cpp::Game) -> Result<(), String> {
+    let (unity, est) = g.unity.clone().unwrap_or(("?".into(), false));
+    if cli::out_opts().json {
+        let doc = json!({
+            "metadata_version": g.meta_ver,
+            "unity": unity,
+            "unity_estimated": est,
+            "arch": g.arch.name(),
+            "abi": g.abi,
+            "flat_dump": g.flat,
+            "protected": g.protected,
+            "thumb_note": "arm32 method addresses have the Thumb bit cleared (arm64: null)",
+            "code_registration": g
+                .regs
+                .as_ref()
+                .filter(|r| r.code_gen_modules != 0)
+                .map(|r| format!("0x{:x}", r.code_gen_modules)),
+            "metadata_registration": g.regs.as_ref().map(|r| format!("0x{:x}", r.addr)),
+            "classes": g.classes.iter().map(|c| {
+                json!({
+                    "image": c.image,
+                    "name": c.name,
+                    "type_def_index": c.index,
+                    "token": c.token,
+                    "valuetype": c.valuetype,
+                    "enum_type": c.enum_type,
+                    "parent": c.parent,
+                    "size": c.size,
+                    "fields": c.fields.iter().map(|f| json!({
+                        "name": f.name,
+                        "type": f.type_name,
+                        "offset": f.offset,
+                        "token": f.token,
+                    })).collect::<Vec<_>>(),
+                })
+            }).collect::<Vec<_>>(),
+        });
+        return cli::emit(&format!("{doc}\n"));
+    }
+    let mut out = vec![format!(
+        "// metadata v{}, unity {unity}{} ({}{}), {}",
+        g.meta_ver,
+        if est {
+            " (estimated from the metadata version)"
+        } else {
+            " (from libil2cpp.so)"
+        },
+        g.arch.name(),
+        g.abi
+            .as_deref()
+            .map(|a| format!(", {a}"))
+            .unwrap_or_default(),
+        if g.flat {
+            "dumped image (addresses are file offsets)"
+        } else {
+            "libil2cpp.so"
+        },
+    )];
+    if let Some(p) = &g.protected {
+        out.push(format!("// protected: {p}"));
+    }
+    if let Some(r) = &g.regs {
+        out.push(format!(
+            "// metadata registration at 0x{:x}{}",
+            r.addr,
+            if r.code_gen_modules != 0 {
+                format!(", code-gen module array at 0x{:x}", r.code_gen_modules)
+            } else {
+                String::new()
+            }
+        ));
+    }
+    if g.arch == crate::il2cpp::Arch::Arm32 {
+        out.push("// arm32: method addresses have the Thumb bit cleared (dump.cs-style)".into());
+    }
+    for c in &g.classes {
+        out.push(format!("// Image: {}", c.image));
+        let kind = if c.enum_type.is_some() {
+            "enum"
+        } else if c.valuetype {
+            "struct"
+        } else {
+            "class"
+        };
+        let base = c
+            .parent
+            .clone()
+            .map(|p| format!(" : {p}"))
+            .unwrap_or_default();
+        let size = c
+            .size
+            .map(|s| format!(" // size {s:#x}"))
+            .unwrap_or_default();
+        out.push(format!(
+            "public {kind} {}{base}  // TypeDefIndex: {}{size}",
+            c.name, c.index
+        ));
+        out.push("{".into());
+        if !c.fields.is_empty() {
+            out.push("    // Fields".into());
+            for f in &c.fields {
+                let off = match f.offset {
+                    Some(o) if o < 0 => " // static".to_string(),
+                    Some(o) => format!(" // {o:#x}"),
+                    None => " // offset unknown".to_string(),
+                };
+                out.push(format!("    public {} {};{off}", f.type_name, f.name));
+            }
+        }
+        out.push("}".into());
     }
     cli::emit_list(&out)
+}
+
+/// Find classes and fields by name (and fields by type name): what a cheat-engine
+/// workflow needs — class, offset, type.
+fn search(g: &crate::il2cpp::Game, field: Option<&str>, type_: Option<&str>) -> Result<(), String> {
+    let mut rows = Vec::new();
+    for c in &g.classes {
+        if let Some(f) = field
+            && c.name.to_lowercase().contains(&f.to_lowercase())
+        {
+            rows.push((
+                format!("{}  {}  class  ({} fields)", c.image, c.name, c.fields.len()),
+                json!({"image": c.image, "class": c.name, "kind": "class", "fields": c.fields.len()}),
+            ));
+        }
+        for fl in &c.fields {
+            let hit_name =
+                field.is_some_and(|f| fl.name.to_lowercase().contains(&f.to_lowercase()));
+            let hit_type =
+                type_.is_some_and(|t| fl.type_name.to_lowercase().contains(&t.to_lowercase()));
+            if !hit_name && !hit_type {
+                continue;
+            }
+            let off = match fl.offset {
+                Some(o) if o < 0 => "static".to_string(),
+                Some(o) => format!("{o:#x}"),
+                None => "?".to_string(),
+            };
+            rows.push((
+                format!(
+                    "{}  {}  {}  {off}  {}",
+                    c.image, c.name, fl.name, fl.type_name
+                ),
+                json!({
+                    "image": c.image, "class": c.name, "kind": "field",
+                    "field": fl.name, "type": fl.type_name, "offset": fl.offset, "token": fl.token,
+                }),
+            ));
+        }
+    }
+    emit(rows)
 }

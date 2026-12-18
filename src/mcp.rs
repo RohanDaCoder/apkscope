@@ -103,8 +103,8 @@ fn tools() -> Value {
          "inputSchema": {"type": "object", "required": ["apk_path", "class"], "properties": {"apk_path": apk, "class": {"type": "string"}, "method": {"type": "string", "description": "omit for all methods"}, "live": {"type": "boolean", "description": "event body for live sessions instead of a console.log script"}}}},
         {"name": "dump_app", "description": "Run the app under Frida and save the DEX files it unpacks at runtime and the scripts it decrypts (packed / protected apps). Needs frida-tools here and frida-server on the device.",
          "inputSchema": {"type": "object", "required": ["apk_path", "out_dir"], "properties": {"apk_path": {"type": "string", "description": "APK path or the app's package name"}, "out_dir": {"type": "string"}, "attach": {"type": "boolean", "description": "attach to the running app instead of spawning it"}, "device": {"type": "string", "description": "frida device id"}, "wait": {"type": "integer", "description": "seconds to collect DEX files (default 15)"}, "scripts_for": {"type": "integer", "description": "seconds to collect scripts (default 15)"}}}},
-        {"name": "il2cpp", "description": "Unity IL2CPP games: C# methods with their native addresses, which method uses a string, or the strings and calls inside one method.",
-         "inputSchema": {"type": "object", "required": ["apk_path"], "properties": page(json!({"apk_path": apk, "extra_paths": {"type": "array", "items": {"type": "string"}, "description": "more APK / split files of the same game"}, "uses": {"type": "string", "description": "methods that use this string"}, "method": {"type": "string", "description": "strings and calls inside this method"}}))}},
+        {"name": "il2cpp", "description": "Unity IL2CPP games: C# methods with their native addresses, which method uses a string, the strings and calls inside one method, a dump.cs-style class dump (fields, types, offsets), field search, the string-literal table and AOB scan signatures. Reads arm64 and armv7 (armeabi-v7a), metadata v31 and v38+; so/metadata take raw or dumped files instead of an APK.",
+         "inputSchema": {"type": "object", "required": ["apk_path"], "properties": page(json!({"apk_path": apk, "extra_paths": {"type": "array", "items": {"type": "string"}, "description": "more APK / split files of the same game"}, "so": {"type": "string", "description": "raw libil2cpp.so or a memory dump of one (instead of the APK)"}, "metadata": {"type": "string", "description": "raw global-metadata.dat (with so)"}, "abi": {"type": "string", "description": "this ABI's split (default: arm64-v8a, else armeabi-v7a)"}, "uses": {"type": "string", "description": "methods that use this string"}, "method": {"type": "string", "description": "strings and calls inside this method"}, "dump": {"type": "boolean", "description": "classes with field names, types and offsets"}, "field": {"type": "string", "description": "find fields and classes by name"}, "type": {"type": "string", "description": "find fields by type name"}, "literals": {"type": "boolean", "description": "the string-literal table"}, "aob": {"type": "boolean", "description": "a masked scan signature per method"}}))}},
         {"name": "flutter", "description": "Flutter apps: Dart snapshot version, native libs and the recovered Dart library tree; api lists hosts, routes and model fields; strings dumps libapp.so strings.",
          "inputSchema": {"type": "object", "required": ["apk_path"], "properties": page(json!({"apk_path": apk, "abi": {"type": "string", "description": "e.g. arm64-v8a"}, "api": {"type": "boolean"}, "strings": {"type": "boolean"}}))}},
         {"name": "rename", "description": "Rename a class or member everywhere apkscope shows it (decompiler, xrefs, GUI, export). Saved in <apk>.apkscope.json next to the APK. An empty new_name removes the rename.",
@@ -571,12 +571,31 @@ fn call(
             run_cli(&args)
         }
         "il2cpp" => {
-            args.extend(["il2cpp".into(), apk]);
-            if let Some(Value::Array(v)) = a.get("extra_paths") {
-                args.extend(v.iter().filter_map(|x| x.as_str().map(str::to_string)));
+            let raw = s(a, "so").zip(s(a, "metadata"));
+            if let Some((so, meta)) = raw {
+                args.extend([
+                    "il2cpp".into(),
+                    "--so".into(),
+                    so,
+                    "--metadata".into(),
+                    meta,
+                ]);
+            } else {
+                args.extend(["il2cpp".into(), apk]);
+                if let Some(Value::Array(v)) = a.get("extra_paths") {
+                    args.extend(v.iter().filter_map(|x| x.as_str().map(str::to_string)));
+                }
             }
+            push_opt(&mut args, "--abi", s(a, "abi"));
             push_opt(&mut args, "--uses", s(a, "uses"));
             push_opt(&mut args, "--method", s(a, "method"));
+            push_opt(&mut args, "--field", s(a, "field"));
+            push_opt(&mut args, "--type", s(a, "type"));
+            for k in ["dump", "literals", "aob"] {
+                if b(a, k) {
+                    args.push(format!("--{k}"))
+                }
+            }
             paging(&mut args);
             run_cli(&args)
         }

@@ -1,7 +1,9 @@
 //! Unity IL2CPP games: C# method names and addresses, string constants, and which method uses
-//! which string, read from `global-metadata.dat` + arm64 `libil2cpp.so` without decompiling everything.
-//! Built and checked against metadata v39 (Unity 6).
+//! which string, read from `global-metadata.dat` + `libil2cpp.so` without decompiling everything.
+//! Checked against metadata v31 (Unity 2022.3+) and v39 (Unity 6); the binary side reads
+//! arm64-v8a and armeabi-v7a (ELF32), stripped or not, plus flat memory dumps of either.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 
@@ -15,13 +17,59 @@ fn cstr(d: &[u8], off: usize) -> &str {
     std::str::from_utf8(&s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())]).unwrap_or("?")
 }
 
+/// The lib's instruction set; sets the pointer width used everywhere below.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Arch {
+    Arm64,
+    Arm32,
+}
+
+impl Arch {
+    fn ptr(self) -> u64 {
+        match self {
+            Arch::Arm64 => 8,
+            Arch::Arm32 => 4,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Arch::Arm64 => "arm64-v8a",
+            Arch::Arm32 => "armeabi-v7a",
+        }
+    }
+}
+
 pub struct Method {
     pub addr: u64,
     pub image: String,
     /// `Namespace.Class::Method`
     pub name: String,
+    /// arm32: the method pointer had the Thumb bit set; `addr` has it cleared
+    pub thumb: bool,
 }
 
+/// One class of the dump: name, fields with resolved types and offsets.
+pub struct ClassDef {
+    pub image: String,
+    pub name: String,
+    pub index: u32,
+    pub token: u32,
+    pub valuetype: bool,
+    pub enum_type: Option<String>,
+    pub parent: Option<String>,
+    pub size: Option<i64>,
+    pub fields: Vec<FieldDef>,
+}
+
+pub struct FieldDef {
+    pub name: String,
+    pub type_name: String,
+    /// instance offset; negative = static (il2cpp marks statics this way); None = unknown
+    pub offset: Option<i64>,
+    pub token: u32,
+}
+
+#[derive(Clone, Debug)]
 struct Sec {
     addr: u64,
     off: u64,
@@ -30,42 +78,94 @@ struct Sec {
     flags: u64,
 }
 
+/// What the signature scan found in a stripped binary: the Il2CppMetadataRegistration
+/// (types, field offsets, sizes) and the code-gen module array — the tail of
+/// Il2CppCodeRegistration, which holds every per-assembly method pointer table.
+pub struct Regs {
+    pub addr: u64,
+    pub code_gen_modules: u64,
+    types: u64,
+    num_types: u64,
+    field_offsets: u64,
+    sizes: u64,
+}
+
 pub struct Game {
     so: Vec<u8>,
     secs: Vec<Sec>,
-    /// R_AARCH64_RELATIVE: where -> value
+    pub arch: Arch,
+    /// no ELF headers: `so` is a dumped image, addresses are file offsets
+    pub flat: bool,
+    /// ABI dir the lib was taken from (None for raw `--so` input)
+    pub abi: Option<String>,
+    /// R_*_RELATIVE: where -> value
     rel: HashMap<u64, u64>,
     /// sorted by address; methods that share one body (identical code folding) share an address
     pub methods: Vec<Method>,
     pub literals: Vec<String>,
+    pub meta_ver: u32,
+    /// (version, estimated): from the .so's version string, or guessed from the metadata version
+    pub unity: Option<(String, bool)>,
+    /// set when a protection was detected (and handled, or reported as unreadable)
+    pub protected: Option<String>,
+    pub regs: Option<Regs>,
+    /// filled when the caller asked for a dump
+    pub classes: Vec<ClassDef>,
 }
 
-/// Pull `global-metadata.dat` and the arm64 `libil2cpp.so` out of APKs, split APKs or `.xapk`/`.apks` bundles.
-pub fn load(paths: &[String]) -> Result<Game, String> {
-    let (mut meta, mut so) = (None, None);
+/// Pull `global-metadata.dat` and a `libil2cpp.so` of any ABI out of APKs, split APKs or
+/// `.xapk`/`.apks` bundles. `abi` prefers that split's lib (default: arm64, else armv7,
+/// else the first one found).
+pub fn load(paths: &[String], abi: Option<&str>, dump: bool) -> Result<Game, String> {
+    let (mut meta, mut libs) = (None, Vec::new());
     for p in paths {
         let f = std::fs::File::open(p).map_err(|e| format!("{p}: {e}"))?;
-        find(f, &mut meta, &mut so, true).map_err(|e| format!("{p}: {e}"))?;
+        find(f, &mut meta, &mut libs, true).map_err(|e| format!("{p}: {e}"))?;
     }
     let meta = meta.ok_or("no global-metadata.dat found (not a Unity IL2CPP game?)")?;
-    let so = so
-        .ok_or("no lib/arm64-v8a/libil2cpp.so found; pass the arm64 split APK too, or the .xapk")?;
-    Game::new(&meta, so)
+    let lib = pick_lib(&libs, abi)
+        .ok_or("no lib/<abi>/libil2cpp.so found; pass the ABI split APK too, the .xapk, or use --so/--metadata with raw files")?;
+    let (a, buf) = lib;
+    Game::new(&meta, buf, Some(a), dump)
+}
+
+/// Raw pair input: a `libil2cpp.so` (or a memory dump of one) plus a `global-metadata.dat`.
+pub fn load_raw(so_path: &str, meta_path: &str, dump: bool) -> Result<Game, String> {
+    let meta = std::fs::read(meta_path).map_err(|e| format!("{meta_path}: {e}"))?;
+    let so = std::fs::read(so_path).map_err(|e| format!("{so_path}: {e}"))?;
+    Game::new(&meta, so, None, dump)
+}
+
+/// Of the libs found in a bundle, the one to read: the requested ABI, else arm64,
+/// else armv7, else the first (reported and rejected later if it is not ARM).
+fn pick_lib(libs: &[(String, Vec<u8>)], want: Option<&str>) -> Option<(String, Vec<u8>)> {
+    let rank = |a: &str| match () {
+        _ if Some(a) == want => 0,
+        _ if a == "arm64-v8a" => 1,
+        _ if a == "armeabi-v7a" || a == "armeabi" => 2,
+        _ => 3,
+    };
+    libs.iter()
+        .enumerate()
+        .min_by_key(|(i, (a, _))| (rank(a), *i))
+        .map(|(_, (a, b))| (a.clone(), b.clone()))
 }
 
 fn find<R: Read + Seek>(
     r: R,
     meta: &mut Option<Vec<u8>>,
-    so: &mut Option<Vec<u8>>,
+    libs: &mut Vec<(String, Vec<u8>)>,
     outer: bool,
 ) -> Result<(), String> {
     let mut z = zip::ZipArchive::new(r).map_err(|e| e.to_string())?;
     for i in 0..z.len() {
         let mut f = z.by_index(i).map_err(|e| e.to_string())?;
         let n = f.name().map_err(|e| e.to_string())?.into_owned();
+        // any ABI's libil2cpp.so; the best one is picked once everything is read
+        let abi = || n.rsplit('/').nth(1).map(str::to_string).unwrap_or_default();
         let kind = if meta.is_none() && n.ends_with("Metadata/global-metadata.dat") {
             1
-        } else if so.is_none() && n.ends_with("arm64-v8a/libil2cpp.so") {
+        } else if n.ends_with("/libil2cpp.so") && !libs.iter().any(|(a, _)| *a == abi()) {
             2
         } else if outer && n.ends_with(".apk") {
             3
@@ -76,21 +176,22 @@ fn find<R: Read + Seek>(
         f.read_to_end(&mut buf).map_err(|e| format!("{n}: {e}"))?;
         match kind {
             1 => *meta = Some(buf),
-            2 => *so = Some(buf),
-            _ => {
-                find(std::io::Cursor::new(buf), meta, so, false).map_err(|e| format!("{n}: {e}"))?
-            }
+            2 => libs.push((abi(), buf)),
+            _ => find(std::io::Cursor::new(buf), meta, libs, false)
+                .map_err(|e| format!("{n}: {e}"))?,
         }
     }
     Ok(())
 }
 
-// metadata header sections (v38+: offset, size, count)
+// metadata header sections (v31: offset+size pairs; v38+: offset+size+count triples).
+// The order is stable from v29 on; indices below match Il2CppDumper / LibCpp2IL.
 const LITERALS: usize = 0;
 const LITERAL_DATA: usize = 1;
 const STRINGS: usize = 2;
 const METHODS: usize = 5;
 const FIELDS: usize = 11;
+const GENERIC_PARAMS: usize = 12;
 const TYPEDEFS: usize = 19;
 const IMAGES: usize = 20;
 
@@ -99,28 +200,42 @@ pub type LitHit = (u64, usize);
 /// A direct call: (address, target address).
 pub type CallHit = (u64, u64);
 
-impl Game {
-    fn new(md: &[u8], so: Vec<u8>) -> Result<Game, String> {
-        if u(md, 0, 4) != 0xFAB1_1BAF {
-            return Err("global-metadata.dat is not plain IL2CPP metadata (encrypted?)".into());
-        }
-        let ver = u(md, 4, 4);
-        if ver < 38 {
-            return Err(format!(
-                "metadata v{ver}: only v38+ (Unity 6) is supported so far"
-            ));
-        }
-        let sec: Vec<(usize, usize, usize)> = (0..31)
-            .map(|i| {
-                (
-                    u(md, 8 + i * 12, 4) as usize,
-                    u(md, 12 + i * 12, 4) as usize,
-                    u(md, 16 + i * 12, 4) as usize,
-                )
-            })
-            .collect();
-        // Unity 6 stores type, type-definition and generic-container indices in 1, 2 or 4 bytes;
-        // the record sizes give the widths: field = 8+T, typedef = 68+3T+G, method = 24+TD+T+G
+/// Record layout of the metadata tables. v38+ compresses table indices to 1/2/4 bytes
+/// (widths derived from the record sizes); v31 uses fixed 4-byte indices and its method
+/// record carries a returnParameterToken.
+struct Layout {
+    typedef_rec: usize,
+    method_rec: usize,
+    field_rec: usize,
+    image_rec: usize,
+    td_parent: usize,
+    td_element: Option<usize>,
+    td_field_start: usize,
+    td_method_start: usize,
+    td_method_count: usize,
+    td_field_count: usize,
+    td_bitfield: usize,
+    td_token: usize,
+    m_name: usize,
+    m_token: usize,
+    f_name: usize,
+    f_type: usize,
+    f_token: usize,
+    /// width of a field's type index
+    type_w: usize,
+    i_first: usize,
+    i_count: usize,
+    /// v38+: counts come from the header (12-byte stride); v31: section size / record size
+    counts_from_header: bool,
+    /// width of the image record's first-type-index / type-count fields
+    i_first_w: usize,
+    i_count_w: usize,
+}
+
+impl Layout {
+    /// The Unity 6 (v38+) sizes as the shipped code derived them: field = 8+T,
+    /// typedef = 68+3T+G, method = 24+TD+T+G, all indices 1, 2 or 4 bytes wide.
+    fn v38(sec: &[(usize, usize, usize)], ver: u32) -> Result<Layout, String> {
         let rec = |i: usize| sec[i].1 / sec[i].2.max(1);
         let bad = || format!("metadata v{ver}: unexpected record sizes");
         let t = rec(FIELDS).checked_sub(8).ok_or_else(bad)?;
@@ -129,31 +244,365 @@ impl Game {
         if ![t, g, td].iter().all(|w| [1, 2, 4].contains(w)) {
             return Err(bad());
         }
-        let s = |i: u64| cstr(md, sec[STRINGS].0 + i as usize).to_string();
+        let base = 8 + 3 * t + g;
+        Ok(Layout {
+            typedef_rec: 68 + 3 * t + g,
+            method_rec: 24 + td + t + g,
+            field_rec: 8 + t,
+            image_rec: rec(IMAGES),
+            td_parent: 8 + 2 * t,
+            td_element: None, // removed in v35, before v38
+            td_field_start: base + 4,
+            td_method_start: base + 8,
+            td_method_count: base + 36,
+            td_field_count: base + 40,
+            td_bitfield: base + 52,
+            td_token: base + 56,
+            m_name: 0,
+            m_token: 12 + td + t + g,
+            f_name: 0,
+            f_type: 4,
+            f_token: 4 + t,
+            type_w: t,
+            i_first: 8,
+            i_count: 8 + td,
+            counts_from_header: true,
+            i_first_w: td,
+            i_count_w: td,
+        })
+    }
 
-        // string literals: sorted start offsets into one blob, plus an end offset
-        let (lo, ld) = (sec[LITERALS], sec[LITERAL_DATA].0);
-        let offs: Vec<usize> = (0..lo.2).map(|i| u(md, lo.0 + i * 4, 4) as usize).collect();
-        let literals = offs
-            .windows(2)
-            .map(|w| {
-                String::from_utf8_lossy(md.get(ld + w[0]..ld + w[1]).unwrap_or_default())
-                    .into_owned()
+    /// v31 (Unity 2022.3.16+): every index is int32; typedefs still have ElementTypeIndex
+    /// (an enum's underlying type), the method record adds returnParameterToken.
+    fn v31() -> Layout {
+        Layout {
+            typedef_rec: 88,
+            method_rec: 36,
+            field_rec: 12,
+            image_rec: 40,
+            td_parent: 16,
+            td_element: Some(20),
+            td_field_start: 32,
+            td_method_start: 36,
+            td_method_count: 64,
+            td_field_count: 68,
+            td_bitfield: 80,
+            td_token: 84,
+            m_name: 0,
+            m_token: 24,
+            f_name: 0,
+            f_type: 4,
+            f_token: 8,
+            type_w: 4,
+            i_first: 8,
+            i_count: 12,
+            counts_from_header: false,
+            i_first_w: 4,
+            i_count_w: 4,
+        }
+    }
+}
+
+/// The parsed metadata: sections, layout, literals, and the string tables' state.
+struct Meta {
+    md: Cow<'static, [u8]>,
+    ver: u32,
+    sec: Vec<(usize, usize, usize)>,
+    lay: Layout,
+    td_count: usize,
+    img_count: usize,
+    literals: Vec<String>,
+    protected: Option<String>,
+}
+
+impl Meta {
+    fn parse(md: &[u8]) -> Result<Meta, String> {
+        let (md, mut protected) = unprotect(md);
+        if u(&md, 0, 4) != 0xFAB1_1BAF {
+            return Err("global-metadata.dat is not plain IL2CPP metadata (encrypted?)".into());
+        }
+        let ver = u(&md, 4, 4) as u32;
+        if ver != 31 && ver < 38 {
+            return Err(format!(
+                "metadata v{ver}: only v31 (Unity 2022.3.16+) and v38+ (Unity 6) are supported so far"
+            ));
+        }
+        let (stride, triple) = if ver >= 38 {
+            (12usize, true)
+        } else {
+            (8, false)
+        };
+        let mut sec: Vec<(usize, usize, usize)> = (0..31)
+            .map(|i| {
+                let o = 8 + i * stride;
+                (u(&md, o, 4) as usize, u(&md, o + 4, 4) as usize, {
+                    if triple { u(&md, o + 8, 4) as usize } else { 0 }
+                })
             })
             .collect();
+        let lay = if ver >= 38 {
+            Layout::v38(&sec, ver)?
+        } else {
+            Layout::v31()
+        };
+        // pair headers carry no counts: table sizes divide by the record sizes
+        if !lay.counts_from_header {
+            for i in [LITERALS, TYPEDEFS, METHODS, FIELDS, IMAGES] {
+                let rec = match i {
+                    TYPEDEFS => lay.typedef_rec,
+                    METHODS => lay.method_rec,
+                    FIELDS => lay.field_rec,
+                    IMAGES => lay.image_rec,
+                    _ => 8,
+                };
+                sec[i].2 = sec[i].1 / rec.max(1);
+            }
+        }
+        let td_count = sec[TYPEDEFS].2;
+        let img_count = sec[IMAGES].2;
+        // the literal data blob: kept apart so a detected XOR key can patch just it
+        let (ld, lsize) = (sec[LITERAL_DATA].0, sec[LITERAL_DATA].1);
+        let mut blob = md.get(ld..ld + lsize).unwrap_or_default().to_vec();
+        let mut lit_table = literals(&blob, &md, &sec, &lay);
+        // a literal blob that decodes to garbage: some protections single-byte-XOR just it.
+        // Detected on the raw bytes: lossy UTF-8 decoding already destroys the pattern.
+        if !lit_table.is_empty()
+            && printable(&blob[..blob.len().min(4096)]) < 0.8
+            && let Some((k, _)) = xor_best(&blob, 0.99)
+        {
+            note(
+                &mut protected,
+                format!("string-literal data single-byte XOR key {k:#04x}"),
+            );
+            for c in blob.iter_mut() {
+                *c ^= k;
+            }
+            lit_table = literals(&blob, &md, &sec, &lay);
+        }
+        // obfuscated string table: the metadata still parses, but names read as garbage
+        let strings = md.get(sec[STRINGS].0..(sec[STRINGS].0 + sec[STRINGS].1).min(md.len()));
+        if printable(strings.unwrap_or_default()) < 0.8 {
+            note(
+                &mut protected,
+                "string table looks encrypted/obfuscated (unknown cipher): names may read as garbage"
+                    .into(),
+            );
+        }
+        Ok(Meta {
+            md,
+            ver,
+            sec,
+            lay,
+            td_count,
+            img_count,
+            literals: lit_table,
+            protected,
+        })
+    }
 
+    fn s(&self, i: u64) -> String {
+        cstr(&self.md, self.sec[STRINGS].0 + i as usize).to_string()
+    }
+}
+
+fn note(p: &mut Option<String>, line: String) {
+    *p = Some(
+        p.take()
+            .map_or(line.clone(), |old| format!("{old}; {line}")),
+    );
+    crate::note!("protected: {line}");
+}
+
+/// A whole-file single-byte-XOR'd metadata keeps its structure: the magic and the version
+/// xor back to sane values. Anything stronger stays unreadable and errors out.
+fn unprotect(md: &[u8]) -> (Cow<'static, [u8]>, Option<String>) {
+    if u(md, 0, 4) == 0xFAB1_1BAF {
+        return (Cow::Owned(md.to_vec()), None);
+    }
+    for k in 1..=255u8 {
+        let dec: Vec<u8> = md.iter().map(|&b| b ^ k).collect();
+        if u(&dec, 0, 4) == 0xFAB1_1BAF && matches!(u(&dec, 4, 4), 24..=130) {
+            return (
+                Cow::Owned(dec),
+                Some(format!("metadata single-byte XOR key {k:#04x}")),
+            );
+        }
+    }
+    (Cow::Owned(md.to_vec()), None)
+}
+
+/// The string-literal table: v31 stores {length, dataIndex} records; v38+ a plain offset
+/// array, the last string running to the end of the data blob.
+fn literals(blob: &[u8], md: &[u8], sec: &[(usize, usize, usize)], lay: &Layout) -> Vec<String> {
+    let lo = sec[LITERALS].0;
+    let lsize = sec[LITERAL_DATA].1;
+    if lay.counts_from_header {
+        let n = sec[LITERALS].2;
+        let offs: Vec<usize> = (0..n).map(|i| u(md, lo + i * 4, 4) as usize).collect();
+        offs.iter()
+            .zip(offs.iter().skip(1).chain([&lsize]))
+            .map(|(&a, &b)| {
+                String::from_utf8_lossy(blob.get(a..b).unwrap_or_default()).into_owned()
+            })
+            .collect()
+    } else {
+        (0..sec[LITERALS].2)
+            .map(|i| {
+                let r = lo + i * 8;
+                let (len, at) = (u(md, r, 4) as usize, u(md, r + 4, 4) as usize);
+                String::from_utf8_lossy(blob.get(at..at + len).unwrap_or_default()).into_owned()
+            })
+            .collect()
+    }
+}
+
+/// Share of printable ASCII in a byte slice: tells a readable string table from an obfuscated one.
+fn printable(d: &[u8]) -> f64 {
+    if d.is_empty() {
+        return 0.0;
+    }
+    d.iter().filter(|&&b| (0x20..0x7f).contains(&b)).count() as f64 / d.len() as f64
+}
+
+/// Letters, digits and spaces: a single-byte XOR key that lands every byte in the ASCII
+/// range often exists (case flips); weighting spaces separates the real key from those.
+fn textish(d: &[u8]) -> f64 {
+    if d.is_empty() {
+        return 0.0;
+    }
+    let (mut alnum, mut spaces) = (0usize, 0usize);
+    for &b in d {
+        if b.is_ascii_alphanumeric() {
+            alnum += 1;
+        } else if b == b' ' {
+            spaces += 1;
+        }
+    }
+    alnum as f64 / d.len() as f64 + 2.0 * spaces as f64 / d.len() as f64
+}
+
+/// Try every single-byte key on `d`'s head; return the best (key, score) above `min`,
+/// scored on text-like bytes (letters, digits, spaces weighted).
+fn xor_best(d: &[u8], min: f64) -> Option<(u8, f64)> {
+    let head = &d[..d.len().min(4096)];
+    let mut best = (0u8, min);
+    for k in 1..=255u8 {
+        let xored: Vec<u8> = head.iter().map(|&b| b ^ k).collect();
+        let score = textish(&xored);
+        if score > best.1 {
+            best = (k, score);
+        }
+    }
+    (best.0 != 0).then_some(best)
+}
+
+/// metadata version -> engine version range, for games whose .so has no version string
+/// (estimated: one metadata version spans several Unity releases; v31 covers 2022.3.16+
+/// through 6000.2, v38+ is Unity 6 / 6000.3+)
+fn unity_from_meta(ver: u32) -> Option<&'static str> {
+    Some(match ver {
+        31 => "2022.3.16+ / 2023.x / 6000.0-6000.2",
+        33 | 35 => "6000.3+",
+        38 | 39 => "6000.3+ / Unity 6",
+        _ => return None,
+    })
+}
+
+/// A Unity version string as it appears in libil2cpp.so ("2022.3.16f1", "6000.0.0b1", "5.6.1p1").
+fn parse_unity_version(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    let digits = |i: usize, j: usize| b[i..j].iter().all(|c| c.is_ascii_digit());
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || b.get(i) != Some(&b'.') {
+        return None;
+    }
+    let major = s[..i].parse::<u32>().ok()?;
+    if !matches!(major, 5 | 6 | 2017..=2026 | 6000) {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < b.len() && b[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == i + 1 || digits(i + 1, j).then_some(b.get(j)).flatten() != Some(&b'.') {
+        return None;
+    }
+    let mut k = j + 1;
+    while k < b.len() && b[k].is_ascii_digit() {
+        k += 1;
+    }
+    if k == j + 1 {
+        return None;
+    }
+    let tail = &s[k..];
+    let tb = tail.as_bytes();
+    let ok = tail.is_empty()
+        || (tb.len() >= 2
+            && matches!(tb[0], b'f' | b'p' | b'b')
+            && tb[1..].iter().all(|c| c.is_ascii_digit()));
+    ok.then_some(s)
+}
+
+impl Game {
+    pub fn new(md: &[u8], so: Vec<u8>, abi: Option<String>, dump: bool) -> Result<Game, String> {
+        let meta = Meta::parse(md)?;
+        let (secs, elf_arch, flat) = sections(&so)?;
+        match elf_arch {
+            Some(a) => Game::build(&meta, so, secs, a, flat, abi, dump),
+            // a flat dump says nothing about the pointer width: the arch that resolves
+            // more method bodies wins (arm64 tried first: most dumps are arm64)
+            None => {
+                let g64 = Game::build(
+                    &meta,
+                    so.clone(),
+                    secs.clone(),
+                    Arch::Arm64,
+                    true,
+                    None,
+                    dump,
+                )?;
+                if !g64.methods.is_empty() {
+                    return Ok(g64);
+                }
+                Game::build(&meta, so, secs, Arch::Arm32, true, None, dump)
+            }
+        }
+    }
+
+    fn build(
+        meta: &Meta,
+        so: Vec<u8>,
+        secs: Vec<Sec>,
+        arch: Arch,
+        flat: bool,
+        abi: Option<String>,
+        dump: bool,
+    ) -> Result<Game, String> {
         let mut g_ = Game {
-            secs: sections(&so)?,
+            arch,
+            flat,
+            abi: if flat { None } else { abi },
+            secs,
             so,
             rel: HashMap::new(),
             methods: Vec::new(),
-            literals,
+            literals: Vec::new(),
+            meta_ver: meta.ver,
+            unity: None,
+            protected: meta.protected.clone(),
+            regs: None,
+            classes: Vec::new(),
         };
         g_.relocs();
 
-        // each assembly's code module starts with a pointer to its name, then the method count and pointer table
+        // each assembly's code module starts with a pointer to its name, then the method
+        // count and pointer table. Symbols are not needed: the name lives in .rodata as a
+        // ".dll" string, and relocations — or, in a dump, the raw pointers — lead to it.
         let mut by_name: HashMap<String, u64> = HashMap::new();
-        for sc in g_.secs.iter().filter(|x| x.ty == 1 && x.flags & 5 == 0) {
+        for sc in g_.string_secs() {
             let d = g_
                 .so
                 .get(sc.off as usize..(sc.off + sc.size) as usize)
@@ -172,34 +621,53 @@ impl Game {
                 }
             }
         }
-        let wanted: HashSet<u64> = by_name.values().copied().collect();
+        let name_addrs: HashSet<u64> = by_name.values().copied().collect();
         let mut refs: HashMap<u64, Vec<u64>> = HashMap::new();
         for (&at, &v) in &g_.rel {
-            if wanted.contains(&v) {
+            if name_addrs.contains(&v) {
                 refs.entry(v).or_default().push(at);
             }
         }
+        // stripped/memory-dumped binary: no relocations, the module pointers sit in the image
+        if refs.len() < by_name.len() {
+            let slots = g_.pointer_slots();
+            for &name_addr in &name_addrs {
+                if !refs.contains_key(&name_addr)
+                    && let Some(&at) = slots.get(&name_addr)
+                {
+                    refs.entry(name_addr).or_default().push(at);
+                }
+            }
+        }
 
-        let (img, tds, ms) = (sec[IMAGES], sec[TYPEDEFS], sec[METHODS]);
-        let (irec, tdrec, mrec) = (rec(IMAGES), rec(TYPEDEFS), rec(METHODS));
+        let (img, tds, ms) = (meta.sec[IMAGES], meta.sec[TYPEDEFS], meta.sec[METHODS]);
+        let lay = &meta.lay;
+        let p = arch.ptr();
         let mut methods = Vec::new();
-        for k in 0..img.2 {
-            let o = img.0 + k * irec;
-            let image = s(u(md, o, 4));
-            let (first, count) = (u(md, o + 8, td), u(md, o + 8 + td, td));
+        let mut modules: Vec<u64> = Vec::new();
+        for k in 0..meta.img_count {
+            let o = img.0 + k * lay.image_rec;
+            let image = meta.s(u(&meta.md, o, 4));
+            let (first, count) = (
+                u(&meta.md, o + lay.i_first, lay.i_first_w),
+                u(&meta.md, o + lay.i_count, lay.i_count_w),
+            );
             let Some(module) = by_name.get(&image).and_then(|a| refs.get(a)).and_then(|v| {
                 v.iter()
                     .copied()
-                    .find(|&m| (1..1 << 20).contains(&g_.read(m + 8)))
+                    .find(|&m| (1..1 << 20).contains(&g_.read(m + p)))
             }) else {
                 continue;
             };
-            let (n, table) = (g_.read(module + 8), g_.read(module + 16));
+            modules.push(module);
+            let (n, table) = (g_.read(module + p), g_.read(module + 2 * p));
             for ty in first..first + count {
-                let o = tds.0 + ty as usize * tdrec;
-                let (name, ns) = (s(u(md, o, 4)), s(u(md, o + 4, 4)));
-                let base = 8 + 3 * t + g;
-                let (mstart, mcount) = (u(md, o + base + 8, 4), u(md, o + base + 36, 2));
+                let o = tds.0 + ty as usize * lay.typedef_rec;
+                let (name, ns) = (meta.s(u(&meta.md, o, 4)), meta.s(u(&meta.md, o + 4, 4)));
+                let (mstart, mcount) = (
+                    u(&meta.md, o + lay.td_method_start, 4),
+                    u(&meta.md, o + lay.td_method_count, 2),
+                );
                 // shortcut: nested types print without their outer class, the link needs the .so type table
                 let class = if ns.is_empty() {
                     name
@@ -207,18 +675,21 @@ impl Game {
                     format!("{ns}.{name}")
                 };
                 for m in mstart..mstart + mcount {
-                    let mo = ms.0 + m as usize * mrec;
-                    let token = u(md, mo + 12 + td + t + g, 4);
+                    let mo = ms.0 + m as usize * lay.method_rec;
+                    let token = u(&meta.md, mo + lay.m_token, 4);
                     let idx = (token & 0xff_ffff).wrapping_sub(1);
                     if idx >= n {
                         continue;
                     }
-                    let addr = g_.read(table + idx * 8);
-                    if addr != 0 {
+                    let raw = g_.read(table + idx * p);
+                    if raw != 0 {
+                        // arm32 method pointers carry the Thumb bit; clear it, remember it
+                        let thumb = arch == Arch::Arm32 && raw & 1 == 1;
                         methods.push(Method {
-                            addr,
+                            addr: raw & !1,
                             image: image.clone(),
-                            name: format!("{class}::{}", s(u(md, mo, 4))),
+                            name: format!("{class}::{}", meta.s(u(&meta.md, mo + lay.m_name, 4))),
+                            thumb,
                         });
                     }
                 }
@@ -226,21 +697,208 @@ impl Game {
         }
         methods.sort_by(|a, b| (a.addr, &a.name).cmp(&(b.addr, &b.name)));
         g_.methods = methods;
+        g_.literals = meta.literals.clone();
+        if arch == Arch::Arm32 {
+            crate::note!(
+                "arm32 libil2cpp: method addresses have the Thumb bit cleared (marked 'thumb' in JSON output)"
+            );
+        }
+
+        // Unity version: the .so's own string, else the metadata version table
+        g_.unity = g_
+            .unity_string()
+            .map(|v| (v.to_string(), false))
+            .or_else(|| unity_from_meta(meta.ver).map(|v| (v.to_string(), true)));
+
+        if dump {
+            g_.regs = g_.find_regs(meta.td_count, &modules);
+            g_.classes = dump_classes(&g_, meta);
+        }
         Ok(g_)
     }
 
+    /// The version string baked into libil2cpp.so ("2022.3.16f1"); first plausible match.
+    fn unity_string(&self) -> Option<String> {
+        for sc in self.string_secs() {
+            let d = self
+                .so
+                .get(sc.off as usize..(sc.off + sc.size) as usize)
+                .unwrap_or_default();
+            let mut start = 0;
+            for (i, &b) in d.iter().enumerate() {
+                if b == 0 {
+                    if let Ok(n) = std::str::from_utf8(&d[start..i])
+                        && parse_unity_version(n).is_some()
+                    {
+                        return Some(n.to_string());
+                    }
+                    start = i + 1;
+                }
+            }
+        }
+        None
+    }
+
+    /// Sections that hold the metadata's strings: read-only, not executable — or everything,
+    /// in a flat dump (there is no way to tell them apart).
+    fn string_secs(&self) -> impl Iterator<Item = &Sec> {
+        self.secs
+            .iter()
+            .filter(|s| self.flat || (s.ty == 1 && s.flags & 5 == 0 && s.addr != 0))
+    }
+
+    fn data_secs(&self) -> impl Iterator<Item = &Sec> {
+        self.secs.iter().filter(|s| {
+            self.flat || (s.ty == 1 && s.flags & 2 != 0 && s.flags & 4 == 0 && s.addr != 0)
+        })
+    }
+
+    /// One pass over the data sections: every pointer-sized value and where it is stored
+    /// (the signature scan for module structs in stripped binaries).
+    fn pointer_slots(&self) -> HashMap<u64, u64> {
+        let p = self.arch.ptr() as usize;
+        let mut slots = HashMap::new();
+        for sc in self.data_secs() {
+            let d = self
+                .so
+                .get(sc.off as usize..(sc.off + sc.size) as usize)
+                .unwrap_or_default();
+            for o in (0..d.len().saturating_sub(p - 1)).step_by(p) {
+                let v = u(d, o, p);
+                if v != 0 {
+                    slots.entry(v).or_insert(sc.addr + o as u64);
+                }
+            }
+        }
+        slots
+    }
+
+    /// Locate Il2CppMetadataRegistration by signature: in the data sections, find a slot
+    /// holding the type-definition count, followed by the sizes array and preceded by the
+    /// field-offsets and types arrays (all native slots). The code-gen module array —
+    /// the tail of Il2CppCodeRegistration — is the run of pointers to known modules.
+    fn find_regs(&self, td_count: usize, modules: &[u64]) -> Option<Regs> {
+        let p = self.arch.ptr();
+        let mut x = None;
+        'scan: for sc in self.data_secs() {
+            let d = self
+                .so
+                .get(sc.off as usize..(sc.off + sc.size) as usize)
+                .unwrap_or_default();
+            for o in (0..d.len().saturating_sub(p as usize - 1)).step_by(p as usize) {
+                let v = u(d, o, p as usize);
+                if v != td_count as u64 {
+                    continue;
+                }
+                let at = sc.addr + o as u64;
+                // [types count, types ptr, ..., fieldOffsets, | tds count | tds ptr, ...]
+                let tds = self.read(at + p);
+                let Some(tds_off) = self.off(tds) else {
+                    continue;
+                };
+                let first_sizes = self.read(tds);
+                let (i_size, n_size) = match self.off(first_sizes) {
+                    Some(so) => (u(&self.so, so, 4) as i64, u(&self.so, so + 4, 4) as i64),
+                    None => continue,
+                };
+                if i_size <= 0 || n_size < 0 || i_size > 0x100_0000 || n_size > 0x100_0000 {
+                    continue;
+                }
+                let (field_offsets, num_types, types) = (
+                    self.read(at - p),
+                    self.read(at - 6 * p),
+                    self.read(at - 5 * p),
+                );
+                let sane = |a: u64| self.off(a).is_some();
+                if !sane(field_offsets)
+                    || !sane(types)
+                    || !sane(self.read(types))
+                    || !(td_count as u64..=td_count as u64 * 64).contains(&num_types)
+                    || tds_off == 0
+                {
+                    continue;
+                }
+                x = Some((at, types, num_types, field_offsets, tds));
+                break 'scan;
+            }
+        }
+        let (at, types, num_types, field_offsets, sizes) = x?;
+        let mut regs = Regs {
+            addr: at - 12 * p,
+            code_gen_modules: 0,
+            types,
+            num_types,
+            field_offsets,
+            sizes,
+        };
+        // codeGenModules: a run of slots pointing at the modules we resolved
+        let known: std::collections::HashSet<u64> = modules.iter().copied().collect();
+        let p = p as usize;
+        let mut best = (0usize, 0u64); // (run length, start address)
+        for sc in self.data_secs() {
+            let d = self
+                .so
+                .get(sc.off as usize..(sc.off + sc.size) as usize)
+                .unwrap_or_default();
+            let (mut run, mut start) = (0usize, 0u64);
+            for o in (0..d.len().saturating_sub(p - 1)).step_by(p) {
+                if known.contains(&u(d, o, p)) {
+                    if run == 0 {
+                        start = sc.addr + o as u64;
+                    }
+                    run += 1;
+                } else {
+                    if run > best.0 {
+                        best = (run, start);
+                    }
+                    run = 0;
+                }
+            }
+            if run > best.0 {
+                best = (run, start);
+            }
+        }
+        if best.0 >= 4 {
+            regs.code_gen_modules = best.1;
+        }
+        Some(regs)
+    }
+
     fn relocs(&mut self) {
-        for sc in self.secs.iter().filter(|x| x.ty == 4) {
-            for k in 0..sc.size / 24 {
-                let o = (sc.off + k * 24) as usize;
-                if u(&self.so, o + 8, 4) == 1027 {
-                    self.rel.insert(u(&self.so, o, 8), u(&self.so, o + 16, 8));
+        match self.arch {
+            Arch::Arm64 => {
+                for sc in self.secs.iter().filter(|x| x.ty == 4) {
+                    for k in 0..sc.size / 24 {
+                        let o = (sc.off + k * 24) as usize;
+                        if u(&self.so, o + 8, 4) == 1027 {
+                            // R_AARCH64_RELATIVE
+                            self.rel.insert(u(&self.so, o, 8), u(&self.so, o + 16, 8));
+                        }
+                    }
+                }
+            }
+            Arch::Arm32 => {
+                for sc in self.secs.iter().filter(|x| x.ty == 9) {
+                    for k in 0..sc.size / 8 {
+                        let o = (sc.off + k * 8) as usize;
+                        let at = u(&self.so, o, 4);
+                        if u(&self.so, o + 4, 4) & 0xff == 23
+                            && let Some(fo) = self.off(at)
+                        {
+                            // R_ARM_RELATIVE: the addend is the value in place
+                            self.rel.insert(at, u(&self.so, fo, 4));
+                        }
+                    }
                 }
             }
         }
     }
 
     fn off(&self, addr: u64) -> Option<usize> {
+        if self.flat {
+            // a dumped image: addresses are file offsets
+            return (addr < self.so.len() as u64).then_some(addr as usize);
+        }
         self.secs
             .iter()
             .find(|s| s.ty != 8 && s.addr != 0 && (s.addr..s.addr + s.size).contains(&addr))
@@ -249,10 +907,10 @@ impl Game {
 
     /// pointer-sized value at `addr` as the loader leaves it (relocated pointers included)
     fn read(&self, addr: u64) -> u64 {
-        self.rel
-            .get(&addr)
-            .copied()
-            .unwrap_or_else(|| self.off(addr).map_or(0, |o| u(&self.so, o, 8)))
+        self.rel.get(&addr).copied().unwrap_or_else(|| {
+            self.off(addr)
+                .map_or(0, |o| u(&self.so, o, self.arch.ptr() as usize))
+        })
     }
 
     /// The method holding `addr`, and how many others share that body.
@@ -266,19 +924,34 @@ impl Game {
         Some((&self.methods[first], i - first))
     }
 
-    /// String literals and direct calls in `[from, to)`.
-    pub fn scan(&self, from: u64, to: u64) -> (Vec<LitHit>, Vec<CallHit>) {
+    /// String literals and direct calls in `[from, to)`. On arm32 the mode (ARM/Thumb)
+    /// of the calling method must be passed; arm64 ignores it.
+    pub fn scan(&self, from: u64, to: u64, thumb: bool) -> (Vec<LitHit>, Vec<CallHit>) {
+        match self.arch {
+            Arch::Arm64 => self.scan64(from, to),
+            Arch::Arm32 if thumb => self.scan_thumb(from, to),
+            Arch::Arm32 => self.scan_arm(from, to),
+        }
+    }
+
+    fn code_words(&self, from: u64, to: u64) -> Option<Vec<u32>> {
+        let o = self.off(from)?;
+        let end = (o + (to - from) as usize).min(self.so.len());
+        let code = self.so.get(o..end).unwrap_or_default();
+        Some(
+            code.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+        )
+    }
+
+    fn scan64(&self, from: u64, to: u64) -> (Vec<LitHit>, Vec<CallHit>) {
         let (mut lits, mut calls) = (Vec::new(), Vec::new());
-        let Some(o) = self.off(from) else {
+        let Some(w) = self.code_words(from, to) else {
             return (lits, calls);
         };
-        let code = self.so.get(o..o + (to - from) as usize).unwrap_or_default();
-        let w: Vec<u32> = code
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
         for (i, &x) in w.iter().enumerate() {
             let pc = from + i as u64 * 4;
             if let Some(page) = adrp_page(pc, x) {
@@ -305,13 +978,131 @@ impl Game {
         (lits, calls)
     }
 
-    /// Every string-literal use in the game code.
-    pub fn literal_uses(&self) -> Vec<(u64, usize)> {
-        self.secs
+    /// armv7 ARM mode: PC-relative literal pool loads, MOVW/MOVT built indices, direct calls.
+    fn scan_arm(&self, from: u64, to: u64) -> (Vec<LitHit>, Vec<CallHit>) {
+        let (mut lits, mut calls) = (Vec::new(), Vec::new());
+        let Some(w) = self.code_words(from, to) else {
+            return (lits, calls);
+        };
+        let mut movw: [Option<u32>; 16] = [None; 16];
+        for (i, &x) in w.iter().enumerate() {
+            let pc = from + i as u64 * 4;
+            if x & 0x0f7f_0000 == 0x051f_0000 {
+                // LDR rD, [pc, #imm]: the pool word holds the metadata slot's address
+                let imm = x & 0xfff;
+                let at = if x & 0x0080_0000 != 0 {
+                    ((pc + 8) & !3) + imm as u64
+                } else {
+                    ((pc + 8) & !3).wrapping_sub(imm as u64)
+                };
+                let slot = self.read(at);
+                if let Some(k) = literal_index(self.read(slot)).filter(|&k| k < self.literals.len())
+                {
+                    lits.push((pc, k));
+                }
+            } else if x & 0x0fe0_0000 == 0x0300_0000 {
+                // MOVW rD, #imm16: a later MOVT completes the index
+                movw[((x >> 12) & 0xf) as usize] = Some((x >> 4) & 0xf000 | x & 0xfff);
+            } else if x & 0x0fe0_0000 == 0x0340_0000 {
+                let lo = movw[((x >> 12) & 0xf) as usize].take();
+                if let Some(lo) = lo {
+                    let hi = (x >> 4) & 0xf000 | x & 0xfff;
+                    if let Some(k) =
+                        literal_index(((hi << 16) | lo) as u64).filter(|&k| k < self.literals.len())
+                    {
+                        lits.push((pc, k));
+                    }
+                }
+            } else if x & 0x0e00_0000 == 0x0a00_0000 {
+                let imm = ((x & 0xff_ffff) << 8) as i32 >> 8;
+                calls.push((pc, pc.wrapping_add(8 + imm as i64 as u64 * 4)));
+            }
+        }
+        (lits, calls)
+    }
+
+    /// armv7 Thumb: LDR literal (16-bit), MOVW/MOVT (32-bit), BL pairs.
+    fn scan_thumb(&self, from: u64, to: u64) -> (Vec<LitHit>, Vec<CallHit>) {
+        let (mut lits, mut calls) = (Vec::new(), Vec::new());
+        let Some(o) = self.off(from) else {
+            return (lits, calls);
+        };
+        let end = (o + (to - from) as usize).min(self.so.len());
+        let code = self.so.get(o..end).unwrap_or_default();
+        let h: Vec<u16> = code
+            .as_chunks::<2>()
+            .0
             .iter()
-            .filter(|s| s.flags & 4 != 0)
-            .flat_map(|s| self.scan(s.addr, s.addr + s.size).0)
-            .collect()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let mut movw: HashMap<u8, (u64, u64)> = HashMap::new(); // rd -> (pc, imm16)
+        let mut i = 0;
+        while i < h.len() {
+            let pc = from + i as u64 * 2;
+            let x = h[i];
+            if x & 0xf800 == 0xf000 && i + 1 < h.len() && h[i + 1] & 0xd000 == 0xd000 {
+                // BL pair: S + I1/I2 (from J1/J2) + imm10 + imm11, all times 4
+                let s = ((x >> 10) & 1) as i64;
+                let (j1, j2) = ((h[i + 1] >> 13) & 1, (h[i + 1] >> 11) & 1);
+                let i1 = (!(j1 as i64 ^ s)) & 1;
+                let i2 = (!(j2 as i64 ^ s)) & 1;
+                let imm = (s << 24)
+                    | (i1 << 23)
+                    | (i2 << 22)
+                    | (((x & 0x3ff) as i64) << 12)
+                    | (((h[i + 1] & 0x7ff) as i64) << 1);
+                let imm = if imm >= 1 << 24 { imm - (1 << 25) } else { imm };
+                calls.push((pc, pc.wrapping_add(4 + imm as u64)));
+                i += 2;
+                continue;
+            }
+            if (x & 0xfbf0 == 0xf240 || x & 0xfbf0 == 0xf2c0)
+                && let Some(&hw2) = h.get(i + 1)
+            {
+                let rd = ((hw2 >> 8) & 7) as u8;
+                let imm = ((x >> 10 & 1) as u64) << 11
+                    | ((x & 0xf) as u64) << 12
+                    | ((hw2 >> 12 & 0x7) as u64) << 8
+                    | (hw2 & 0xff) as u64;
+                if x & 0xfbf0 == 0xf240 {
+                    movw.insert(rd, (pc, imm));
+                } else if let Some((wpc, lo)) = movw.remove(&rd)
+                    && let Some(k) =
+                        literal_index((imm << 16) | lo).filter(|&k| k < self.literals.len())
+                {
+                    lits.push((wpc, k));
+                }
+                i += 2;
+                continue;
+            }
+            if x & 0xf800 == 0x4800 {
+                // LDR rD, [pc, #imm8*4]: the pool word holds the metadata slot's address
+                let at = ((pc + 4) & !3) + (x & 0xff) as u64 * 4;
+                let slot = self.read(at);
+                if let Some(k) = literal_index(self.read(slot)).filter(|&k| k < self.literals.len())
+                {
+                    lits.push((pc, k));
+                }
+            }
+            i += 1;
+        }
+        (lits, calls)
+    }
+
+    /// Every string-literal use in the game code. arm32 runs both decoders (ARM and Thumb
+    /// code live side by side in one lib); arm64 has one.
+    pub fn literal_uses(&self) -> Vec<(u64, usize)> {
+        let mut out = Vec::new();
+        for s in self.secs.iter().filter(|s| s.flags & 4 != 0) {
+            let (a, b) = (s.addr, s.addr + s.size);
+            if self.arch == Arch::Arm64 {
+                out.extend(self.scan64(a, b).0);
+            } else {
+                out.extend(self.scan_arm(a, b).0);
+                out.extend(self.scan_thumb(a, b).0);
+            }
+        }
+        out
     }
 
     /// End of the method body starting at `addr` (the next method's start, capped).
@@ -322,29 +1113,428 @@ impl Game {
             .map_or(addr + 0x1000, |m| m.addr)
             .min(addr + 0x10000)
     }
+
+    /// An array-of-bytes signature for a method: its first `len` bytes with immediates
+    /// (and relocated words) masked as `??`, for external memory scanners.
+    pub fn aob(&self, m: &Method, len: usize) -> Option<String> {
+        let end = self.end_of(m.addr);
+        let len = len.min((end - m.addr) as usize);
+        let o = self.off(m.addr)?;
+        let code = self.so.get(o..o + len).unwrap_or_default().to_vec();
+        let mut mask = vec![false; code.len()];
+        let rel_word = |at: u64| self.rel.contains_key(&at);
+        match self.arch {
+            Arch::Arm64 => {
+                for (i, c) in code.as_chunks::<4>().0.iter().enumerate() {
+                    let x = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    let at = m.addr + i as u64 * 4;
+                    let wm = if rel_word(at) {
+                        0xffff_ffff
+                    } else {
+                        arm64_imm_mask(x)
+                    };
+                    mask_word(&mut mask, i * 4, wm);
+                }
+            }
+            Arch::Arm32 if !m.thumb => {
+                for (i, c) in code.as_chunks::<4>().0.iter().enumerate() {
+                    let x = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    let at = m.addr + i as u64 * 4;
+                    let wm = if rel_word(at) {
+                        0xffff_ffff
+                    } else {
+                        arm_imm_mask(x)
+                    };
+                    mask_word(&mut mask, i * 4, wm);
+                }
+            }
+            Arch::Arm32 => {
+                let h: Vec<u16> = code
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let mut i = 0;
+                while i < h.len() {
+                    let x = h[i];
+                    // 32-bit Thumb instructions start with 0xE800-0xFFFF
+                    if x >= 0xe800 && i + 1 < h.len() {
+                        let (m0, m1) = thumb_mask32(x, h[i + 1]);
+                        mask_hw(&mut mask, i, m0);
+                        mask_hw(&mut mask, i + 1, m1);
+                        i += 2;
+                    } else {
+                        mask_hw(&mut mask, i, thumb_mask16(x));
+                        i += 1;
+                    }
+                }
+            }
+        }
+        Some(
+            code.iter()
+                .enumerate()
+                .map(|(i, &b)| {
+                    if mask[i] {
+                        "??".to_string()
+                    } else {
+                        format!("{b:02X}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    }
 }
 
-fn sections(d: &[u8]) -> Result<Vec<Sec>, String> {
-    if d.get(..4) != Some(b"\x7fELF") || d[4] != 2 || u(d, 18, 2) != 0xb7 {
-        return Err("libil2cpp.so is not a 64-bit arm64 ELF".into());
+fn mask_word(mask: &mut [bool], byte: usize, wm: u32) {
+    for b in 0..4 {
+        if byte + b < mask.len() {
+            // a byte is wildcarded when any of its bits is masked
+            mask[byte + b] |= (wm >> (8 * b)) & 0xff != 0;
+        }
     }
-    let (shoff, ent, n) = (
-        u(d, 0x28, 8) as usize,
-        u(d, 0x3a, 2) as usize,
-        u(d, 0x3c, 2) as usize,
-    );
-    Ok((0..n)
-        .map(|i| {
-            let o = shoff + i * ent;
-            Sec {
-                ty: u(d, o + 4, 4) as u32,
-                flags: u(d, o + 8, 8),
-                addr: u(d, o + 0x10, 8),
-                off: u(d, o + 0x18, 8),
-                size: u(d, o + 0x20, 8),
+}
+
+fn mask_hw(mask: &mut [bool], hw: usize, m: u16) {
+    for b in 0..2 {
+        if hw * 2 + b < mask.len() {
+            mask[hw * 2 + b] |= (m >> (8 * b)) & 0xff != 0;
+        }
+    }
+}
+
+/// arm64: wildcard the immediate of every instruction class that encodes one; registers
+/// and opcodes stay literal.
+fn arm64_imm_mask(x: u32) -> u32 {
+    if x & 0x9f00_0000 == 0x9000_0000 {
+        0x60ff_ffe0 // adrp imm
+    } else if x & 0x7f80_0000 == 0x5280_0000 || x & 0x7f80_0000 == 0x7280_0000 {
+        0x007f_fffe // movz/movk imm16+hw
+    } else if x & 0x7c00_0000 == 0x1400_0000 {
+        0x03ff_ffff // b/bl imm26
+    } else if (x & 0x7f00_0000 == 0x3400_0000) // cbz/cbnz imm19
+        || (x & 0x7f00_0000 == 0x3600_0000) // tbz/tbnz imm14+bit40
+        || (x & 0x9f00_0000 == 0x1000_0000) // adr imm
+        || (x & 0xff00_0000 == 0x5800_0000)
+    // ldr literal imm19
+    {
+        0x00ff_ffe0
+    } else {
+        0
+    }
+}
+
+/// armv7 ARM mode: MOVW/MOVT, B/BL, PC-relative LDR, data-processing immediates.
+fn arm_imm_mask(x: u32) -> u32 {
+    if x & 0x0ff0_0000 == 0x0300_0000 || x & 0x0ff0_0000 == 0x0340_0000 {
+        0x000f_0fff // movw/movt imm16
+    } else if x & 0x0e00_0000 == 0x0a00_0000 {
+        0x00ff_ffff // b/bl imm24
+    } else if x & 0x0f7f_0000 == 0x051f_0000 || x & 0x0e00_0000 == 0x0200_0000 {
+        // ldr literal imm12 / data-processing imm12 (rotate included)
+        0x0000_0fff
+    } else {
+        0
+    }
+}
+
+/// Thumb 32-bit instructions: (first halfword mask, second halfword mask).
+fn thumb_mask32(a: u16, b: u16) -> (u16, u16) {
+    if a & 0xfbf0 == 0xf240 || a & 0xfbf0 == 0xf2c0 {
+        (0x040f, 0x700f) // MOVW/MOVT: i+imm4, imm3+imm8
+    } else if a & 0xf800 == 0xf000 && b & 0xd000 == 0xd000 {
+        (0x07ff, 0x2fff) // BL/BLX pair: S+imm10, J1+J2+imm11
+    } else {
+        (0, 0)
+    }
+}
+
+fn thumb_mask16(x: u16) -> u16 {
+    if x & 0xf800 == 0x4800 {
+        0x00ff // LDR literal imm8
+    } else {
+        0
+    }
+}
+
+/// The dump's type names, resolved through the metadata registration's types array and
+/// the metadata's own tables (typedef names, generic parameter names).
+struct Namer<'a> {
+    g: &'a Game,
+    regs: Option<&'a Regs>,
+    td_names: Vec<String>,
+    generics: Vec<String>,
+}
+
+impl<'a> Namer<'a> {
+    fn ty(&self, idx: u64, depth: u8) -> String {
+        let Some(r) = self.regs else {
+            return format!("type#{idx}");
+        };
+        if idx >= r.num_types {
+            return format!("type#{idx}");
+        }
+        let tp = self.g.read(r.types + idx * self.g.arch.ptr());
+        if self.g.off(tp).is_none() {
+            return format!("type#{idx}");
+        }
+        self.at(tp, depth)
+    }
+
+    /// An Il2CppType struct the binary points at directly: { data, bits }, the type in
+    /// bits 23:16, a class/enum definition or a payload in data.
+    fn at(&self, tp: u64, depth: u8) -> String {
+        let p = self.g.arch.ptr();
+        let data = self.g.read(tp);
+        let bits = self
+            .g
+            .off(tp)
+            .map_or(0, |o| u(&self.g.so, o + p as usize, 4) as u32);
+        let ty = (bits >> 16) & 0xff;
+        if depth > 3 {
+            return "?".into();
+        }
+        match ty {
+            0x01 => "void".into(),
+            0x02 => "bool".into(),
+            0x03 => "char".into(),
+            0x04 => "sbyte".into(),
+            0x05 => "byte".into(),
+            0x06 => "short".into(),
+            0x07 => "ushort".into(),
+            0x08 => "int".into(),
+            0x09 => "uint".into(),
+            0x0a => "long".into(),
+            0x0b => "ulong".into(),
+            0x0c => "float".into(),
+            0x0d => "double".into(),
+            0x0e => "string".into(),
+            0x16 => "TypedReference".into(),
+            0x18 => "IntPtr".into(),
+            0x19 => "UIntPtr".into(),
+            0x1c => "object".into(),
+            0x11 | 0x12 => self
+                .td_names
+                .get(data as usize)
+                .cloned()
+                .unwrap_or_else(|| format!("class#{data}")),
+            0x0f => format!("{}*", self.at(data, depth + 1)),
+            0x1d => format!("{}[]", self.at(data, depth + 1)),
+            0x13 | 0x1e => self
+                .generics
+                .get(data as usize)
+                .cloned()
+                .unwrap_or_else(|| format!("T{data}")),
+            0x15 => self.generic_inst(data, depth),
+            0x14 => {
+                // Il2CppArrayType: element type, lengths, lower bounds, then rank
+                let rank = self.g.off(data + 3 * p).map_or(1, |o| u(&self.g.so, o, 1)) as usize;
+                let elem = self.g.read(data);
+                format!(
+                    "{}[{}]",
+                    self.at(elem, depth + 1),
+                    ",".repeat(rank.saturating_sub(1))
+                )
+            }
+            _ => format!("type#{ty:x}"),
+        }
+    }
+
+    /// Il2CppGenericClass: a pointer to the definition Il2CppType, then the class
+    /// instantiation (count + argument type pointers). "List`1" prints as List<int>.
+    fn generic_inst(&self, gc: u64, depth: u8) -> String {
+        let p = self.g.arch.ptr();
+        let def = self.g.read(gc);
+        let base = self.at(def, depth + 1);
+        let base = base.rsplit('`').next().unwrap_or(&base).to_string();
+        let inst = self.g.read(gc + p);
+        if self.g.off(inst).is_none() {
+            return format!("{base}<?>");
+        }
+        let (count, argv) = (self.g.read(inst), self.g.read(inst + p));
+        let args: Vec<String> = (0..count.min(4))
+            .map(|i| self.at(self.g.read(argv + i * p), depth + 1))
+            .collect();
+        let mut args = args;
+        if count > 4 {
+            args.push("...".into());
+        }
+        format!("{base}<{}>", args.join(","))
+    }
+}
+
+/// Classes for the dump: field names, resolved types and offsets. Without the metadata
+/// registration (not found, or the binary is stripped beyond recognition) fields still
+/// list their names, types fall back to `type#N`, offsets to null.
+fn dump_classes(g: &Game, meta: &Meta) -> Vec<ClassDef> {
+    let (md, sec, lay) = (&meta.md, &meta.sec, &meta.lay);
+    let s = |i: u64| cstr(md, sec[STRINGS].0 + i as usize).to_string();
+    let td_names: Vec<String> = (0..meta.td_count)
+        .map(|t| {
+            let o = sec[TYPEDEFS].0 + t * lay.typedef_rec;
+            let (name, ns) = (s(u(md, o, 4)), s(u(md, o + 4, 4)));
+            if ns.is_empty() {
+                name
+            } else {
+                format!("{ns}.{name}")
             }
         })
-        .collect())
+        .collect();
+    let generics: Vec<String> = (0..sec[GENERIC_PARAMS].1 / 16)
+        .map(|i| s(u(md, sec[GENERIC_PARAMS].0 + i * 16 + 4, 4)))
+        .collect();
+    let namer = Namer {
+        g,
+        regs: g.regs.as_ref(),
+        td_names,
+        generics,
+    };
+    // image k owns typedefs [first, first+count)
+    let images: Vec<(String, u64, u64)> = (0..meta.img_count)
+        .map(|k| {
+            let o = sec[IMAGES].0 + k * lay.image_rec;
+            (
+                s(u(md, o, 4)),
+                u(md, o + lay.i_first, lay.i_first_w),
+                u(md, o + lay.i_count, lay.i_count_w),
+            )
+        })
+        .collect();
+    let have = g.regs.is_some();
+    let mut out = Vec::new();
+    for t in 0..meta.td_count as u64 {
+        let o = sec[TYPEDEFS].0 + t as usize * lay.typedef_rec;
+        let (name, ns) = (s(u(md, o, 4)), s(u(md, o + 4, 4)));
+        let bitfield = u(md, o + lay.td_bitfield, 4);
+        let (fstart, fcount) = (
+            u(md, o + lay.td_field_start, 4) as usize,
+            u(md, o + lay.td_field_count, 2) as usize,
+        );
+        let class = if ns.is_empty() {
+            name
+        } else {
+            format!("{ns}.{name}")
+        };
+        let offs: Vec<i32> = g
+            .regs
+            .as_ref()
+            .and_then(|r| {
+                let arr = g.read(r.field_offsets + t * g.arch.ptr());
+                let n = g.off(arr)?;
+                Some((0..fcount).map(|i| u(&g.so, n + i * 4, 4) as i32).collect())
+            })
+            .unwrap_or_default();
+        let size = g.regs.as_ref().and_then(|r| {
+            let szp = g.read(r.sizes + t * g.arch.ptr());
+            g.off(szp).map(|n| u(&g.so, n, 4) as i64)
+        });
+        let mut fields = Vec::new();
+        for i in 0..fcount {
+            let fo = sec[FIELDS].0 + (fstart + i) * lay.field_rec;
+            let ftype = u(md, fo + lay.f_type, lay.type_w);
+            fields.push(FieldDef {
+                name: s(u(md, fo + lay.f_name, 4)),
+                type_name: if have {
+                    namer.ty(ftype, 0)
+                } else {
+                    format!("type#{ftype}")
+                },
+                offset: offs.get(i).map(|&v| v as i64),
+                token: u(md, fo + lay.f_token, 4) as u32,
+            });
+        }
+        out.push(ClassDef {
+            image: images
+                .iter()
+                .find(|(_, first, count)| (*first..*first + *count).contains(&t))
+                .map_or_else(String::new, |(n, _, _)| n.clone()),
+            name: class,
+            index: t as u32,
+            token: u(md, o + lay.td_token, 4) as u32,
+            valuetype: bitfield & 1 == 1,
+            enum_type: lay
+                .td_element
+                .filter(|_| have)
+                .map(|e| u(md, o + e, lay.type_w))
+                // all-ones (of the index width) marks a class with no enum underlying type
+                .filter(|e| *e != (1u64 << (8 * lay.type_w as u64)) - 1)
+                .map(|e| namer.ty(e, 1)),
+            parent: have
+                .then(|| namer.ty(u(md, o + lay.td_parent, lay.type_w), 2))
+                .filter(|p| !p.starts_with("type#")),
+            size,
+            fields,
+        });
+    }
+    out
+}
+
+/// ELF sections of the lib: arm64 or armv7 (ELF32). Anything without the ELF magic is a
+/// flat memory dump: one section at base 0, so addresses are file offsets, and the
+/// arch is tried both ways by the caller.
+fn sections(d: &[u8]) -> Result<(Vec<Sec>, Option<Arch>, bool), String> {
+    if d.get(..4) != Some(b"\x7fELF") {
+        return Ok((
+            vec![Sec {
+                ty: 1,
+                flags: 6,
+                addr: 0,
+                off: 0,
+                size: d.len() as u64,
+            }],
+            None,
+            true,
+        ));
+    }
+    let (arch, shoff, ent, n) = match (d[4], u(d, 18, 2)) {
+        (2, 0xb7) => (
+            Arch::Arm64,
+            u(d, 0x28, 8) as usize,
+            u(d, 0x3a, 2) as usize,
+            u(d, 0x3c, 2) as usize,
+        ),
+        (1, 0x28) => (
+            Arch::Arm32,
+            u(d, 0x20, 4) as usize,
+            u(d, 0x2e, 2) as usize,
+            u(d, 0x30, 2) as usize,
+        ),
+        (2, m) => {
+            return Err(format!(
+                "libil2cpp.so is 64-bit but not arm64 (machine {m:#x})"
+            ));
+        }
+        (1, m) => {
+            return Err(format!(
+                "libil2cpp.so is 32-bit but not arm (machine {m:#x})"
+            ));
+        }
+        (c, _) => return Err(format!("libil2cpp.so has an unknown ELF class ({c})")),
+    };
+    let secs = (0..n)
+        .map(|i| {
+            let o = shoff + i * ent;
+            if arch == Arch::Arm64 {
+                Sec {
+                    ty: u(d, o + 4, 4) as u32,
+                    flags: u(d, o + 8, 8),
+                    addr: u(d, o + 0x10, 8),
+                    off: u(d, o + 0x18, 8),
+                    size: u(d, o + 0x20, 8),
+                }
+            } else {
+                Sec {
+                    ty: u(d, o + 4, 4) as u32,
+                    flags: u(d, o + 8, 4),
+                    addr: u(d, o + 0xc, 4),
+                    off: u(d, o + 0x10, 4),
+                    size: u(d, o + 0x14, 4),
+                }
+            }
+        })
+        .collect();
+    Ok((secs, Some(arch), false))
 }
 
 /// Page an `adrp` instruction at `pc` points to.

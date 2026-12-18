@@ -216,7 +216,14 @@ Examples:
   apkscope il2cpp game.apk                          C# methods with their native addresses
   apkscope il2cpp game.apk --uses \"api.example.com\"   which methods use a string
   apkscope il2cpp game.apk --method Login            strings and calls inside a method
-  apkscope il2cpp base.apk config.arm64_v8a.apk      a split game: base plus its ABI split";
+  apkscope il2cpp base.apk config.arm64_v8a.apk      a split game: base plus its ABI split
+  apkscope il2cpp game.xapk --abi armeabi-v7a        a 32-bit Unity game: armv7 splits read too
+  apkscope il2cpp --so libil2cpp.so --metadata global-metadata.dat   raw or dumped files, no APK
+  apkscope il2cpp game.apk --dump                    classes with field names, types, offsets (dump.cs style)
+  apkscope il2cpp game.apk --dump --json             the same dump as one machine-readable JSON document
+  apkscope il2cpp game.apk --field health            find fields and classes by name (class, offset, type)
+  apkscope il2cpp game.apk --literals                the string-literal table (v31 records, XOR-decoded)
+  apkscope il2cpp game.apk --aob                     a masked scan signature per method (for memory scanners)";
 
 pub const FLUTTER: &str = "\
 Examples:
