@@ -132,6 +132,24 @@ pub struct Game {
     /// own scan (a run of pointers to {data, bits} structs validated by the typedefs'
     /// byval indices); field type names, attrs and computed offsets all come from it
     types: Option<Types>,
+    /// what the metadata parse had to repair (runtime-patched or corrupt sections)
+    pub salvage: Vec<String>,
+    /// the tables the dump reads, with their per-section confidence
+    pub sections: Vec<SectionInfo>,
+    /// what a dump could not get (registration, types table, classes) — populated so
+    /// --dump --json reports failures explicitly instead of reading as null-less
+    pub failures: Vec<String>,
+}
+
+/// One metadata table the dump reads: offset, size, record count, and whether the parse
+/// had to clamp it (a runtime patch or corruption).
+#[derive(Clone)]
+pub struct SectionInfo {
+    pub name: &'static str,
+    pub offset: usize,
+    pub size: usize,
+    pub count: usize,
+    pub clamped: bool,
 }
 
 /// The binary's Il2CppType table: an array of pointers to Il2CppType structs.
@@ -451,13 +469,29 @@ struct Meta {
     img_count: usize,
     literals: Vec<String>,
     protected: Option<String>,
+    /// what a runtime patch or corruption forced the parser to repair, section by section
+    salvage: Vec<String>,
+    /// the section indices `salvage` talks about (the dump reports them as not `ok`)
+    clamped: HashSet<usize>,
 }
 
 impl Meta {
     fn parse(md: &[u8]) -> Result<Meta, String> {
         let (md, mut protected) = unprotect(md);
         if u(&md, 0, 4) != 0xFAB1_1BAF {
-            return Err("global-metadata.dat is not plain IL2CPP metadata (encrypted?)".into());
+            // report why, instead of a bare "encrypted?": the plain header is mostly zeros,
+            // so high entropy means a real cipher this code cannot undo
+            let head = &md[..md.len().min(512)];
+            let e = entropy(head);
+            return Err(format!(
+                "global-metadata.dat is not plain IL2CPP metadata: no XOR key decodes it \
+                 (header entropy {e:.2} bits/byte{})",
+                if e > 6.0 {
+                    ", an encrypted or packed file — dump it from memory after the game decrypts it"
+                } else {
+                    ", a damaged or truncated file"
+                }
+            ));
         }
         let ver = u(&md, 4, 4) as u32;
         if !(24..=31).contains(&ver) && ver < 38 {
@@ -512,6 +546,50 @@ impl Meta {
             ver.to_string()
         };
         let images = lay.images;
+        // a runtime patch or corruption can leave sections pointing outside the file:
+        // clamp what hangs over the edge and remember the repair (per-section confidence)
+        let mut salvage: Vec<String> = Vec::new();
+        let mut clamped: HashSet<usize> = HashSet::new();
+        let file_len = md.len();
+        let names = |i: usize| {
+            [
+                (LITERALS, "string literals"),
+                (LITERAL_DATA, "string literal data"),
+                (STRINGS, "strings"),
+                (METHODS, "methods"),
+                (FIELDS, "fields"),
+                (GENERIC_PARAMS, "generic parameters"),
+                (TYPEDEFS, "typedefs"),
+                (IMAGES, "images"),
+                (RGCTX_IMAGES, "images"),
+                (ASSEMBLIES, "assemblies"),
+            ]
+            .iter()
+            .find(|(k, _)| *k == i)
+            .map(|(_, n)| *n)
+            .unwrap_or("section")
+        };
+        for (i, entry) in sec.iter_mut().enumerate().take(31) {
+            if (i <= TYPEDEFS || i == images || i == images + 1) && entry.1 > 0 {
+                let (off, size) = (entry.0, entry.1);
+                if off >= file_len {
+                    salvage.push(format!(
+                        "{} section offset {off:#x} is past the file end ({file_len}): dropped",
+                        names(i)
+                    ));
+                    *entry = (0, 0, 0);
+                    clamped.insert(i);
+                } else if off + size > file_len {
+                    salvage.push(format!(
+                        "{} section runs past the file end: size clamped {size:#x} -> {:#x}",
+                        names(i),
+                        file_len - off
+                    ));
+                    entry.1 = file_len - off;
+                    clamped.insert(i);
+                }
+            }
+        }
         // pair headers carry no counts: table sizes divide by the record sizes
         if !lay.counts_from_header {
             for i in [LITERALS, TYPEDEFS, METHODS, FIELDS, images] {
@@ -566,6 +644,8 @@ impl Meta {
             img_count,
             literals: lit_table,
             protected,
+            salvage,
+            clamped,
         })
     }
 
@@ -582,22 +662,117 @@ fn note(p: &mut Option<String>, line: String) {
     crate::note!("protected: {line}");
 }
 
-/// A whole-file single-byte-XOR'd metadata keeps its structure: the magic and the version
-/// xor back to sane values. Anything stronger stays unreadable and errors out.
+/// A whole-file single-byte- or short repeating-XOR'd metadata keeps its structure: the
+/// magic and the version xor back to sane values. Anything stronger stays unreadable and
+/// errors out. The known plaintext: the magic (4 bytes) pins key bytes 0..4, the version
+/// (16..=130, upper bytes zero) pins the rest for keys up to 8 bytes — the common
+/// protector scheme.
 fn unprotect(md: &[u8]) -> (Cow<'static, [u8]>, Option<String>) {
     if u(md, 0, 4) == 0xFAB1_1BAF {
         return (Cow::Owned(md.to_vec()), None);
     }
-    for k in 1..=255u8 {
-        let dec: Vec<u8> = md.iter().map(|&b| b ^ k).collect();
-        if u(&dec, 0, 4) == 0xFAB1_1BAF && matches!(u(&dec, 4, 4), 24..=130) {
+    if let Some((key, dec)) = xor_whole_file(md, 1) {
+        return (
+            Cow::Owned(dec),
+            Some(format!(
+                "metadata single-byte XOR key {:#04x}",
+                key[0]
+            )),
+        );
+    }
+    for len in 2..=8u8 {
+        if let Some((key, dec)) = xor_whole_file(md, len) {
             return (
                 Cow::Owned(dec),
-                Some(format!("metadata single-byte XOR key {k:#04x}")),
+                Some(format!(
+                    "metadata repeating {}-byte XOR key {}",
+                    key.len(),
+                    key.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                )),
             );
         }
     }
     (Cow::Owned(md.to_vec()), None)
+}
+
+/// The decrypting repeating-XOR key of `len` bytes and the whole file under it, when
+/// the known plaintext (magic + version + first-section offset) decodes to a sane header.
+fn xor_head(md: &[u8], len: u8) -> Option<(Vec<u8>, Vec<u8>)> {
+    const MAGIC: [u8; 4] = 0xFAB1_1BAF_u32.to_le_bytes();
+    if md.len() < 32 {
+        return None;
+    }
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    if len <= 4 {
+        // the magic alone determines the whole key
+        keys.push((0..len as usize).map(|i| md[i] ^ MAGIC[i]).collect());
+    } else {
+        // bytes 4..8 are the version (16..=130, so upper 3 bytes zero): every candidate
+        // version pins one more key byte, the rest come from the zero bytes
+        for ver in 16..=130u32 {
+            let vb = ver.to_le_bytes();
+            let mut key: Vec<u8> = (0..4).map(|i| md[i] ^ MAGIC[i]).collect();
+            for i in 4..len as usize {
+                key.push(md[i] ^ vb[i - 4]);
+            }
+            keys.push(key);
+        }
+    }
+    let dec_head = |key: &[u8]| -> bool {
+        let head = md.len().min(32);
+        let dec: Vec<u8> = md[..head]
+            .iter()
+            .zip(key.iter().cycle())
+            .map(|(&b, &k)| b ^ k)
+            .collect();
+        u(&dec, 0, 4) == 0xFAB1_1BAF
+            && (16..=130).contains(&(u(&dec, 4, 4) as u32))
+            && (64..4096).contains(&(u(&dec, 8, 4) as usize))
+    };
+    for key in keys {
+        if dec_head(&key) {
+            let dec: Vec<u8> = md.iter().zip(key.iter().cycle()).map(|(&b, &k)| b ^ k).collect();
+            return Some((key, dec));
+        }
+    }
+    None
+}
+
+fn xor_whole_file(md: &[u8], len: u8) -> Option<(Vec<u8>, Vec<u8>)> {
+    if len == 1 {
+        for k in 1..=255u8 {
+            let head: Vec<u8> = md[..md.len().min(32)].iter().map(|&b| b ^ k).collect();
+            if u(&head, 0, 4) == 0xFAB1_1BAF
+                && matches!(u(&head, 4, 4), 24..=130)
+                && (64..4096).contains(&(u(&head, 8, 4) as usize))
+            {
+                return Some((vec![k], md.iter().map(|&b| b ^ k).collect()));
+            }
+        }
+        return None;
+    }
+    xor_head(md, len)
+}
+
+/// Shannon entropy of the byte distribution, in bits per byte. A plain metadata header
+/// is mostly zeros and small numbers (well under 4); strong encryption shows 7+.
+fn entropy(d: &[u8]) -> f64 {
+    if d.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0usize; 256];
+    for &b in d {
+        counts[b as usize] += 1;
+    }
+    let n = d.len() as f64;
+    -counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = c as f64 / n;
+            p * p.log2()
+        })
+        .sum::<f64>()
 }
 
 /// The string-literal table: v31 stores {length, dataIndex} records; v38+ a plain offset
@@ -816,6 +991,9 @@ impl Game {
             classes: Vec::new(),
             usages: HashMap::new(),
             types: None,
+            salvage: meta.salvage.clone(),
+            sections: Vec::new(),
+            failures: Vec::new(),
         };
         g_.relocs();
 
@@ -1015,6 +1193,49 @@ impl Game {
                 }
             }
             g_.classes = dump_classes(&g_, meta);
+            // per-section confidence for the tables the dump actually reads
+            g_.sections = [
+                ("string literals", LITERALS),
+                ("string literal data", LITERAL_DATA),
+                ("strings", STRINGS),
+                ("methods", METHODS),
+                ("fields", FIELDS),
+                ("generic parameters", GENERIC_PARAMS),
+                ("typedefs", TYPEDEFS),
+                ("images", meta.lay.images),
+            ]
+            .iter()
+            .map(|(name, i)| SectionInfo {
+                name,
+                offset: meta.sec[*i].0,
+                size: meta.sec[*i].1,
+                count: meta.sec[*i].2,
+                clamped: meta.clamped.contains(i),
+            })
+            .collect();
+            // what could not be had — explicit, not silently missing
+            if g_.regs.is_none() {
+                g_.failures.push(
+                    "metadata registration not found: offsets and sizes are computed estimates".into(),
+                );
+            }
+            if g_.types.is_none() {
+                g_.failures.push(
+                    "types table not found: field types read as type#N".into(),
+                );
+            }
+            if g_.classes.is_empty() {
+                g_.failures.push("no classes could be read from the metadata".into());
+            } else {
+                let skipped = meta.td_count.saturating_sub(g_.classes.len());
+                if skipped > 0 {
+                    g_.failures.push(format!(
+                        "{skipped} of {} typedefs skipped (unreadable names: \
+                         runtime-patched or corrupt)",
+                        meta.td_count
+                    ));
+                }
+            }
         }
         Ok(g_)
     }
@@ -1325,6 +1546,11 @@ impl Game {
             self.read(tp),
             u(&self.so, o + self.arch.ptr() as usize, 4) as u32,
         ))
+    }
+
+    /// The types table's address, when one was found (registration or scan).
+    pub fn types_table(&self) -> Option<u64> {
+        self.types.map(|t| t.addr)
     }
 
     fn relocs(&mut self) {
@@ -1998,9 +2224,14 @@ fn dump_classes(g: &Game, meta: &Meta) -> Vec<ClassDef> {
     let have = g.types.is_some();
     let mut layouts: HashMap<u32, Option<ComputedLayout>> = HashMap::new();
     let mut out = Vec::new();
-    for t in 0..meta.td_count as u64 {
+    'cls: for t in 0..meta.td_count as u64 {
         let o = sec[TYPEDEFS].0 + t as usize * lay.typedef_rec;
         let (name, ns) = (s(u(md, o, 4)), s(u(md, o + 4, 4)));
+        // a class whose name reads empty survived a runtime patch or corruption badly:
+        // skip it (counted in the dump's failures) instead of dumping noise
+        if name.is_empty() || name == "?" {
+            continue 'cls;
+        }
         let bitfield = u(md, o + lay.td_bitfield, 4);
         let (fstart, fcount) = (
             u(md, o + lay.td_field_start, 4) as usize,

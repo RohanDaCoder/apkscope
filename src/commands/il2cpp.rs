@@ -199,13 +199,25 @@ fn dump(g: &crate::il2cpp::Game) -> Result<(), String> {
             "abi": g.abi,
             "flat_dump": g.flat,
             "protected": g.protected,
+            "failures": g.failures,
+            "salvage": g.salvage,
+            "sections": g.sections.iter().map(|x| json!({
+                "name": x.name,
+                "offset": x.offset,
+                "size": x.size,
+                "count": x.count,
+                "state": if x.clamped { "clamped" } else { "ok" },
+            })).collect::<Vec<_>>(),
             "thumb_note": "arm32 method addresses have the Thumb bit cleared (arm64: null)",
-            "code_registration": g
-                .regs
-                .as_ref()
-                .filter(|r| r.code_gen_modules != 0)
-                .map(|r| format!("0x{:x}", r.code_gen_modules)),
-            "metadata_registration": g.regs.as_ref().map(|r| format!("0x{:x}", r.addr)),
+            "registrations": {
+                "metadata": g.regs.as_ref().map(|r| format!("0x{:x}", r.addr)),
+                "code_gen_modules": g
+                    .regs
+                    .as_ref()
+                    .filter(|r| r.code_gen_modules != 0)
+                    .map(|r| format!("0x{:x}", r.code_gen_modules)),
+                "types": g.types_table().map(|a| format!("0x{:x}", a)),
+            },
             "classes": g.classes.iter().map(|c| {
                 json!({
                     "image": c.image,
@@ -252,6 +264,12 @@ fn dump(g: &crate::il2cpp::Game) -> Result<(), String> {
     )];
     if let Some(p) = &g.protected {
         out.push(format!("// protected: {p}"));
+    }
+    for f in &g.failures {
+        out.push(format!("// limit: {f}"));
+    }
+    for s in &g.salvage {
+        out.push(format!("// salvage: {s}"));
     }
     if let Some(r) = &g.regs {
         out.push(format!(

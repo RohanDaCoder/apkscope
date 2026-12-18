@@ -529,8 +529,12 @@ Nothing is signed unless you call `sign`. Fallible functions return `apkscope_co
   v24.1 games resolve methods through the flat method-pointer array, v24.2+ through the per-image
   code-gen modules, both located by signature in stripped binaries, and pre-v27 string-literal
   uses are mapped through the metadataUsages slots the runtime would fill. Memory dumps of
-  libil2cpp (no ELF headers, addresses become file offsets) load through `--so`. Single-byte-XOR'd
-  metadata or literal data is detected and decoded; stronger ciphers are reported, not cracked.
+  libil2cpp (no ELF headers, addresses become file offsets) load through `--so`. Single-byte and short
+  repeating (2-8 byte) XOR'd metadata is detected and decoded via the known-plaintext header;
+  a header no key decodes reports its entropy and says whether it looks encrypted or damaged,
+  stronger ciphers are reported, not cracked. Runtime-patched or corrupt sections are clamped
+  to the file and the repairs are listed (salvage notes, per-section state) in --dump --json,
+  which also fills registrations (addresses), failures and protected explicitly.
   The Unity version falls back to an estimate from the metadata version when the .so string is
   stripped. `--field`/`--type` offsets come from the binary's field-offset tables when found;
   when the registration is missing, the types table is located by its own scan (validated by the

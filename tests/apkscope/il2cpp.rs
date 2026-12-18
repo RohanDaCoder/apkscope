@@ -986,3 +986,95 @@ fn binary_offsets_mark_static_and_const() {
     assert!(player.fields[3].const_);
     assert_eq!(player.fields[3].offset, None);
 }
+
+#[test]
+fn repeating_xor_metadata_is_decrypted() {
+    let md = build_metadata(31);
+    // a 4-byte key: the magic alone pins every key byte
+    let key = [0x12u8, 0x34, 0xab, 0xcd];
+    let xored: Vec<u8> = md
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| b ^ key[i % key.len()])
+        .collect();
+    let g = Game::new(&xored, arm32_dump(), None, false).unwrap();
+    assert!(
+        g.protected
+            .as_deref()
+            .unwrap()
+            .contains("repeating 4-byte XOR key 1234abcd")
+    );
+    assert_eq!(g.meta_ver, 31);
+    assert_eq!(g.methods.len(), 1);
+
+    // a 6-byte key: the magic pins bytes 0..4, the version (31, upper bytes zero) pins 4..6
+    let key6 = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66];
+    let xored: Vec<u8> = md
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| b ^ key6[i % 6])
+        .collect();
+    let g = Game::new(&xored, arm32_dump(), None, false).unwrap();
+    assert!(
+        g.protected
+            .as_deref()
+            .unwrap()
+            .contains("repeating 6-byte XOR key 112233445566"),
+        "{:?}",
+        g.protected
+    );
+    assert_eq!(g.meta_ver, 31);
+}
+
+#[test]
+fn clamped_section_is_salvaged() {
+    let mut md = build_metadata(31);
+    // a runtime patch left the strings section claiming 0x10000000 bytes: clamped to the
+    // file, noted in salvage, reported as not-ok in sections
+    let o = 8 + STRINGS * 8 + 4;
+    md[o..o + 4].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+    let g = Game::new(&md, arm32_dump(), None, true).unwrap();
+    assert!(
+        g.salvage
+            .iter()
+            .any(|s| s.contains("strings section runs past the file end"))
+    );
+    assert!(g.sections.iter().any(|s| s.name == "strings" && s.clamped));
+    // the classes still come out: the table was clamped, not dropped
+    assert!(g.classes.iter().any(|c| c.name == "Game.Player"));
+    assert!(g.sections.iter().any(|s| s.name == "typedefs" && !s.clamped));
+}
+
+#[test]
+fn encrypted_metadata_reports_entropy() {
+    // pseudo-random bytes: no XOR key decodes them, the header reads as high entropy
+    let garbage: Vec<u8> = (0..4096u32)
+        .map(|i| {
+            let mut x = i.wrapping_mul(0x9E37_79B1);
+            x ^= x >> 16;
+            x = x.wrapping_mul(0x45d9_f3b);
+            x ^= x >> 16;
+            x as u8
+        })
+        .collect();
+    assert!(entropy(&garbage[..512]) > 6.0);
+    let Err(e) = Game::new(&garbage, arm32_dump(), None, false) else {
+        panic!("random bytes must not parse");
+    };
+    assert!(e.contains("entropy"), "{e}");
+    assert!(e.contains("encrypted"), "{e}");
+}
+
+#[test]
+fn dump_json_diagnostics_are_explicit() {
+    // with the registration gone, the failures say so instead of reading as missing keys
+    let mut so = arm32_dump_pre38();
+    so[0x330..0x334].copy_from_slice(&0u32.to_le_bytes());
+    let g = Game::new(&build_meta_pre38(24, 2), so, None, true).unwrap();
+    assert!(
+        g.failures
+            .iter()
+            .any(|f| f.contains("metadata registration not found"))
+    );
+    assert!(g.sections.iter().any(|s| s.name == "typedefs"));
+}
