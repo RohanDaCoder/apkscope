@@ -544,7 +544,11 @@ Nothing is signed unless you call `sign`. Fallible functions return `apkscope_co
   to the file and the repairs are listed (salvage notes, per-section state) in --dump --json,
   which also fills registrations (addresses), failures and protected explicitly.
   The Unity version falls back to an estimate from the metadata version when the .so string is
-  stripped. `--diff OLD NEW` compares two `--dump --json` outputs (or APKs) — classes and fields
+  stripped. Splits are found across the whole bundle — base, config and density splits,
+  asset packs and `.obb` expansions, nested zips up to three levels deep — without an
+  `--abi` hint, and `--abi` defaults to the connected device's ABI (adb
+  `ro.product.cpu.abi`) when one is attached, else arm64. `--diff OLD NEW` compares two
+  `--dump --json` outputs (or APKs) — classes and fields
   that appeared or disappeared, types that changed, and the cheat-update question answered
   exactly: offsets, sizes and method addresses that moved (text sections or one JSON object).
   Dump results are cached under `~/.cache/apkscope/il2cpp/` keyed by the metadata + lib contents,

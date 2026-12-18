@@ -1199,3 +1199,70 @@ fn ranges_json_manifest_loads() {
     let img = crate::il2cpp::merge_segments(base_low, &segs).unwrap();
     assert_eq!(img.len(), 0x800 + (so.len() - 0x700));
 }
+
+#[test]
+fn nested_bundles_and_obb_discovery() {
+    use std::io::Write as _;
+    let dir = std::env::temp_dir().join(format!("apkscope-il2cpp-nest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = zip::write::SimpleFileOptions::default();
+    let meta = build_meta_pre38(24, 2);
+    let so = arm32_dump_pre38();
+
+    // a config split inside an asset-pack zip inside an .obb — the lib hides three
+    // levels deep, the metadata sits in the plain base
+    let mut split = Vec::new();
+    {
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut split));
+        w.start_file("lib/armeabi-v7a/libil2cpp.so", opts).unwrap();
+        w.write_all(&so).unwrap();
+        w.finish().unwrap();
+    }
+    let mut pack = Vec::new();
+    {
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut pack));
+        w.start_file("config.armeabi_v7a.apk", opts).unwrap();
+        w.write_all(&split).unwrap();
+        w.finish().unwrap();
+    }
+    let obb = dir.join("main.1.com.example.game.obb");
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&obb).unwrap());
+        w.start_file("assets/asset-pack.zip", opts).unwrap();
+        w.write_all(&pack).unwrap();
+        w.finish().unwrap();
+    }
+    let base = dir.join("base.apk");
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&base).unwrap());
+        w.start_file("assets/bin/Data/Managed/Metadata/global-metadata.dat", opts)
+            .unwrap();
+        w.write_all(&meta).unwrap();
+        w.finish().unwrap();
+    }
+    // both inputs in one load: the metadata from the base, the armv7 lib from the
+    // obb's nested asset-pack split — no --abi hint given
+    let g = crate::il2cpp::load(
+        &[base.display().to_string(), obb.display().to_string()],
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(g.arch, Arch::Arm32);
+    assert_eq!(g.meta_ver, 24);
+    assert_eq!(g.methods.len(), 2, "the deeply-nested lib resolves");
+}
+
+#[test]
+fn device_abi_is_a_known_abi_or_none() {
+    // in a sandbox without adb this is None; on a dev machine with a device it must be
+    // one of the Android ABIs apkscope understands
+    match crate::il2cpp::device_abi(None) {
+        None => {}
+        Some(a) => assert!(
+            ["arm64-v8a", "armeabi-v7a", "armeabi", "x86_64", "x86"].contains(&a.as_str()),
+            "{a}"
+        ),
+    }
+}

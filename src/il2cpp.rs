@@ -161,17 +161,36 @@ struct Types {
     count: u64,
 }
 
+/// The ABI of the connected device (`ro.product.cpu.abi` via adb), if one is: used to
+/// pick the split's lib without a manual `--abi`. None when adb is missing, no device is
+/// attached or several are (then pass --device or --abi).
+pub fn device_abi(device: Option<&str>) -> Option<String> {
+    let out = crate::install::adb(device, &["shell", "getprop", "ro.product.cpu.abi"]).ok()?;
+    let abi = out.trim();
+    (abi == "arm64-v8a" || abi == "armeabi-v7a" || abi == "armeabi" || abi == "x86_64" || abi == "x86")
+        .then(|| abi.to_string())
+}
+
 /// Pull `global-metadata.dat` and a `libil2cpp.so` of any ABI out of APKs, split APKs or
-/// `.xapk`/`.apks` bundles. `abi` prefers that split's lib (default: arm64, else armv7,
-/// else the first one found).
+/// `.xapk`/`.apks` bundles. `abi` prefers that split's lib (default: the connected
+/// device's ABI when one is, else arm64, else armv7, else the first one found).
 pub fn load(paths: &[String], abi: Option<&str>, dump: bool) -> Result<Game, String> {
     let (mut meta, mut libs) = (None, Vec::new());
     for p in paths {
         let f = std::fs::File::open(p).map_err(|e| format!("{p}: {e}"))?;
-        find(f, &mut meta, &mut libs, true).map_err(|e| format!("{p}: {e}"))?;
+        find(f, &mut meta, &mut libs, 3).map_err(|e| format!("{p}: {e}"))?;
     }
     let meta = meta.ok_or("no global-metadata.dat found (not a Unity IL2CPP game?)")?;
-    let lib = pick_lib(&libs, abi)
+    // no --abi: a connected device's ABI picks the split (native-bridge emulators run
+    // arm-on-x86, so the device list is the truth, not this machine's)
+    let abi = match abi {
+        Some(a) => Some(a.to_string()),
+        None => device_abi(None).map(|a| {
+            crate::note!("no --abi: using {a}, the connected device's ABI");
+            a
+        }),
+    };
+    let lib = pick_lib(&libs, abi.as_deref())
         .ok_or("no lib/<abi>/libil2cpp.so found; pass the ABI split APK too, the .xapk, or use --so/--metadata with raw files")?;
     let (a, buf) = lib;
     // the parsed-dump cache: same metadata + lib contents serve the dump without
@@ -509,7 +528,7 @@ fn find<R: Read + Seek>(
     r: R,
     meta: &mut Option<Vec<u8>>,
     libs: &mut Vec<(String, Vec<u8>)>,
-    outer: bool,
+    depth: usize,
 ) -> Result<(), String> {
     let mut z = zip::ZipArchive::new(r).map_err(|e| e.to_string())?;
     for i in 0..z.len() {
@@ -517,11 +536,20 @@ fn find<R: Read + Seek>(
         let n = f.name().map_err(|e| e.to_string())?.into_owned();
         // any ABI's libil2cpp.so; the best one is picked once everything is read
         let abi = || n.rsplit('/').nth(1).map(str::to_string).unwrap_or_default();
+        // nested bundles recurse: .apk splits inside .xapk/.apks bundles, asset packs,
+        // .obb expansions — the metadata can sit in the base while the matching ABI's
+        // lib lives in a config split or an install-time asset pack
+        let bundle = || {
+            depth > 0
+                && [".apk", ".apks", ".xapk", ".apkm", ".zip", ".obb", ".assetpack"]
+                    .iter()
+                    .any(|e| n.to_lowercase().ends_with(e))
+        };
         let kind = if meta.is_none() && n.ends_with("Metadata/global-metadata.dat") {
             1
         } else if n.ends_with("/libil2cpp.so") && !libs.iter().any(|(a, _)| *a == abi()) {
             2
-        } else if outer && n.ends_with(".apk") {
+        } else if bundle() {
             3
         } else {
             continue;
@@ -531,7 +559,7 @@ fn find<R: Read + Seek>(
         match kind {
             1 => *meta = Some(buf),
             2 => libs.push((abi(), buf)),
-            _ => find(std::io::Cursor::new(buf), meta, libs, false)
+            _ => find(std::io::Cursor::new(buf), meta, libs, depth - 1)
                 .map_err(|e| format!("{n}: {e}"))?,
         }
     }

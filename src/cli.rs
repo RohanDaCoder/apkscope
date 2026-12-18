@@ -712,7 +712,7 @@ pub struct Il2cppArgs {
     /// raw global-metadata.dat instead of APK inputs
     #[arg(long, value_name = "FILE")]
     pub metadata: Option<String>,
-    /// read this ABI's split (default: arm64-v8a, else armeabi-v7a, else the first found)
+    /// read this ABI's split (default: a connected device's ABI, else arm64-v8a, else armeabi-v7a, else the first found)
     #[arg(long, value_name = "NAME")]
     pub abi: Option<String>,
     /// methods that use a string containing this

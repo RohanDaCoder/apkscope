@@ -8,7 +8,9 @@
 use std::io::Read;
 use std::process::{Command, Stdio};
 
-fn adb(device: Option<&str>, args: &[&str]) -> Result<String, String> {
+/// Run adb once (the caller picks the serial, if any). Shared with the il2cpp command's
+/// device-aware ABI pick.
+pub(crate) fn adb(device: Option<&str>, args: &[&str]) -> Result<String, String> {
     let mut c = Command::new("adb");
     if let Some(d) = device {
         c.args(["-s", d]);
