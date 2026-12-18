@@ -317,8 +317,7 @@ pub fn rebuild_elf(arch: Arch, base_low: u64, segs: &[Segment], out: &str) -> Re
         Arch::Arm64 => 183u16,
         Arch::Arm32 => 40,
     };
-    let (is64, ptr) = (arch == Arch::Arm64, arch.ptr() as usize);
-    let align = if is64 { 8 } else { 4 };
+    let is64 = arch == Arch::Arm64;
     // headers, then the fragment data (aligned), then shstrtab + section headers
     let mut names = String::from("\0");
     let mut name_at = Vec::new();
