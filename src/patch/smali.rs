@@ -133,6 +133,14 @@ pub fn returns(text: &mut String, at: &At, value: Option<&str>) -> Result<usize,
             )
         })?;
         out.push_str(&stub(ret, value, &at.note)?);
+        // the code goes, the method's annotations and its parameters' stay: without
+        // `.annotation runtime …JavascriptInterface;` a WebView bridge method silently
+        // stops being callable from JavaScript, and `Throws`, `Signature` and keep
+        // annotations go the same way
+        for l in annos_and_params(&lines[start + 1..end]) {
+            out.push_str(&l);
+            out.push('\n');
+        }
         out.push_str(lines[end]);
         out.push('\n');
         at_line = end + 1;
@@ -272,6 +280,56 @@ fn count(l: &str, from: &str) -> usize {
         return 0;
     }
     l.match_indices(from).count()
+}
+
+/// The `.param` and `.annotation` blocks of a method body, top to bottom, as many as
+/// there are: what a `<return>` keeps when it replaces the code. A `.param` line
+/// stands alone unless it has annotations, which the `.end param` after them says;
+/// the body loop of the reader takes directives and instructions in any order, so the
+/// kept blocks sit after the stub's code as well as before it.
+fn annos_and_params(body: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < body.len() {
+        let t = body[i].trim_start();
+        if t.starts_with(".param") {
+            out.push(body[i].to_string());
+            i += 1;
+            // the param's own annotations and the `.end param` that closes a param
+            // that has any — anything else ends the param line
+            while i < body.len() {
+                if body[i].trim_start().starts_with(".annotation") {
+                    i = annotation_block(body, i, &mut out);
+                } else if body[i].trim() == ".end param" {
+                    out.push(body[i].to_string());
+                    i += 1;
+                    break;
+                } else {
+                    break;
+                }
+            }
+        } else if t.starts_with(".annotation") {
+            i = annotation_block(body, i, &mut out);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// One `.annotation` … `.end annotation` block from `i`, copied whole into `out`; the
+/// line after it. A block without its end is kept as it is — the assembler is the
+/// check on everything the edited text claims.
+fn annotation_block(body: &[&str], i: usize, out: &mut Vec<String>) -> usize {
+    let mut j = i;
+    while j < body.len() {
+        out.push(body[j].to_string());
+        if body[j].trim() == ".end annotation" {
+            return j + 1;
+        }
+        j += 1;
+    }
+    body.len()
 }
 
 /// The return descriptor of a `.method` header line: `Z` of `.method public enabled()Z`.

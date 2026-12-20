@@ -20,6 +20,11 @@ pub fn patch(a: &PatchArgs) -> Result<(), String> {
     let (Some(input), Some(output)) = (&a.input, &a.output) else {
         return Err("give the APK to patch and where to write it (or --list)".into());
     };
+    if chosen.is_empty() {
+        // like the viewer's Apply: nothing checked, nothing to write, no re-signed
+        // APK that only looks patched
+        return Err("every patch is skipped: nothing to apply".into());
+    }
     let t = std::time::Instant::now();
     let src = session::prepare(input)?;
     if let Some(target) = &bundle.target {
@@ -29,8 +34,13 @@ pub fn patch(a: &PatchArgs) -> Result<(), String> {
     let key = super::build::sign_key(jar, !a.sign.no_sign, &a.sign)?;
     let mut edits = rebuild::Edits::new();
     let mut strings = BTreeMap::new();
+    // which patch set which string, for the duplicate error and the refusal's blame
+    let mut string_by: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut classes: Option<smali::Classes> = None;
     let mut smali_texts: BTreeMap<String, String> = BTreeMap::new();
+    // the op notes are held until the APK is written: a bundle that fails later must
+    // not have said that earlier patches applied
+    let mut notes: Vec<String> = Vec::new();
     let chosen_len = chosen.len();
     for p in chosen {
         for op in &p.ops {
@@ -38,17 +48,26 @@ pub fn patch(a: &PatchArgs) -> Result<(), String> {
                 Op::Return { .. } | Op::Replace { .. } => {
                     let note = format!("{}: {}", p.name, where_(op));
                     let msg = code_op(op, &note, &mut classes, &mut smali_texts, &src)?;
-                    crate::note!("{note}: {msg}");
+                    notes.push(format!("{note}: {msg}"));
                 }
                 Op::Str {
                     name,
                     config,
                     value,
                 } => {
-                    strings.insert(
-                        (config.clone().unwrap_or_default(), name.clone()),
-                        value.clone(),
-                    );
+                    let key = (config.clone().unwrap_or_default(), name.clone());
+                    // the second of two ops on one string would silently win; name both
+                    if let Some(prev) = string_by.insert(key.clone(), p.name.clone()) {
+                        return Err(format!(
+                            "string {name:?}{} is set twice, by patch {prev:?} and patch {:?}",
+                            config
+                                .as_deref()
+                                .map(|c| format!(" (config {c:?})"))
+                                .unwrap_or_default(),
+                            p.name
+                        ));
+                    }
+                    strings.insert(key, value.clone());
                 }
             }
         }
@@ -60,22 +79,24 @@ pub fn patch(a: &PatchArgs) -> Result<(), String> {
                 .map_err(|e| format!("{class}: {e}"))?;
         }
         let changed = classes.write(&mut edits)?;
-        crate::note!(
+        notes.push(format!(
             "assembled {} edited class(es) into {}",
             smali_texts.len(),
             changed.join(", ")
-        );
+        ));
     }
     if !strings.is_empty() {
         let table = export::open(&src)?
             .read("resources.arsc")
             .ok_or("no resources.arsc: <string> edits need one")?;
-        edits.insert(
-            "resources.arsc".into(),
-            Some(arsc::set_strings(&table, &strings)?),
-        );
+        let set = arsc::set_strings(&table, &strings)
+            .map_err(|e| string_refusal(e, &table, &strings, &string_by))?;
+        edits.insert("resources.arsc".into(), Some(set));
     }
     let size = export::write_apk(&src, &edits, std::path::Path::new(output), key.as_ref())?;
+    for n in &notes {
+        crate::note!("{n}");
+    }
     crate::note!(
         "wrote {output} ({} bytes, {} edits, {} of {} patch(es)) in {:.1}s",
         size,
@@ -93,6 +114,28 @@ pub fn patch(a: &PatchArgs) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// A failed `<string>` edit, naming the patch that asked for it: the whole-batch error
+/// names only the resource, and a refusal should say whose string the table refused.
+/// Only the error path pays for the one-at-a-time retry.
+fn string_refusal(
+    batch: apkscope_core::Error,
+    table: &[u8],
+    strings: &BTreeMap<(String, String), String>,
+    by: &BTreeMap<(String, String), String>,
+) -> String {
+    for (key, value) in strings {
+        let one = std::iter::once((key.clone(), value.clone())).collect();
+        if let Err(e) = arsc::set_strings(table, &one) {
+            return match by.get(key) {
+                Some(p) => format!("patch {p:?}: {e}"),
+                None => e.to_string(),
+            };
+        }
+    }
+    // not one string's refusal — a broken table, say: the batch error as it is
+    batch.to_string()
 }
 
 /// One code op — `<return>` or `<replace>` — applied to the class's smali text.

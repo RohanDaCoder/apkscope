@@ -690,7 +690,8 @@ fn call(
             for (k, f) in [("only", "--only"), ("skip", "--skip")] {
                 if let Some(Value::Array(v)) = a.get(k) {
                     for x in v.iter().filter_map(Value::as_str) {
-                        args.extend([f.to_string(), x.to_string()]);
+                        // one argument: a patch named `-y` is a name, not a flag
+                        args.push(format!("{f}={x}"));
                     }
                 }
             }

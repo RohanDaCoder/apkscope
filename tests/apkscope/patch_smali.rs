@@ -70,6 +70,87 @@ fn returns_stubs_every_overload_of_a_name() {
     );
 }
 
+/// A bridge fixture as the printer writes it: a method-level `JavascriptInterface`
+/// annotation, and a parameter that is named and carries an annotation of its own
+/// inside a `.param` block, next to a `Throws` annotation with an array value.
+const BRIDGE: &str = r#".class public Ltest/Bridge;
+.super Ljava/lang/Object;
+
+.method public postMessage(Ljava/lang/String;)Z
+    .locals 1
+    .param p1, "message"    # Ljava/lang/String;
+    .annotation runtime Landroid/webkit/JavascriptInterface;
+    .end annotation
+    const/4 v0, 0x1
+    return v0
+.end method
+
+.method public toBytes(Ljava/lang/String;)[B
+    .locals 2
+    .param p1, "text"    # Ljava/lang/String;
+    .annotation runtime Ltest/NonNull;
+        value = "yes"
+    .end annotation
+    .end param
+    .annotation system Ljava/lang/Throws;
+        value = {
+            Ljava/io/UnsupportedEncodingException;
+        }
+    .end annotation
+    invoke-virtual {p1}, Ljava/lang/String;->getBytes()[B
+    move-result-object v0
+    return-object v0
+.end method
+"#;
+
+/// A `<return>` replaces the code, not the annotations: without
+/// `.annotation runtime …JavascriptInterface;` a WebView bridge method silently stops
+/// being callable from JavaScript, and `Throws` and a named, annotated parameter go
+/// the same way.
+#[test]
+fn returns_keeps_the_annotations_and_params() {
+    let mut text = BRIDGE.to_string();
+    let n = returns(
+        &mut text,
+        &At {
+            class: "Ltest/Bridge;".into(),
+            method: "postMessage".into(),
+            sig: Some("(Ljava/lang/String;)Z".into()),
+            note: "at".into(),
+        },
+        Some("false"),
+    )
+    .unwrap();
+    assert_eq!(n, 1);
+    assert!(text.contains(".annotation runtime Landroid/webkit/JavascriptInterface;"));
+    assert!(text.contains(".end annotation"));
+    assert!(text.contains(r#".param p1, "message""#));
+    assert!(text.contains("const/4 v0, 0x0"));
+    assert!(!text.contains("const/4 v0, 0x1\n"));
+    // the annotated parameter and the Throws annotation with its array
+    let n = returns(
+        &mut text,
+        &At {
+            class: "Ltest/Bridge;".into(),
+            method: "toBytes".into(),
+            sig: Some("(Ljava/lang/String;)[B".into()),
+            note: "at".into(),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(n, 1);
+    assert!(text.contains(r#".param p1, "text""#));
+    assert!(text.contains(".annotation runtime Ltest/NonNull;"));
+    assert!(text.contains(r#"value = "yes""#));
+    assert!(text.contains(".end param"));
+    assert!(text.contains(".annotation system Ljava/lang/Throws;"));
+    assert!(text.contains("Ljava/io/UnsupportedEncodingException;"));
+    // the code is the stub now, both methods
+    assert!(text.contains("const/4 v0, 0x0\n    return-object v0"));
+    assert!(!text.contains("getBytes"));
+}
+
 #[test]
 fn replaces_swaps_text_in_a_method() {
     let mut text = CLASS.to_string();

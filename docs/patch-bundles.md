@@ -20,9 +20,11 @@ bytes, and a pattern that does not match is an error, not a silently unpatched m
 
 ## Sharing a bundle
 
-The point of a bundle is that it travels: write one, send it, and whoever gets it runs the
-same one command on the APK they downloaded, `.apk` or an `.xapk` / `.apks` / `.apkm` split
-bundle (whose base split is what is patched), and gets a patched, signed APK out. Nothing
+A bundle is the same edits, written down and reviewed, that you run again: on your own
+build, or on the next version of your test app. It travels as one file next to the app it
+belongs to, and the same one command applies it — `apk` or an `.xapk` / `.apks` / `.apkm`
+split bundle (whose base split is what is patched) — while `<target>` says which app and
+which versions it is known to fit, so it does not quietly run on anything else. Nothing
 else is needed: not a signing key (apkscope's debug key signs by default), not the smali,
 not a build of this source tree.
 
@@ -56,12 +58,15 @@ Everything about the format:
 
 - **`<bundle>`** — `name`, `author`, `version`, `description`, all optional. Must be the root.
 - **`<target>`** — what the bundle is for: `package` (required), and any of `versionName`,
-  `minVersionCode`, `maxVersionCode`. Every part given must match the APK's manifest; a
-  missing part of the manifest fails the check too. Omit `<target>` to patch any APK.
+  `minVersionCode`, `maxVersionCode`. One per bundle. Every part given must match the APK's
+  manifest; a missing part of the manifest fails the check too. Omit `<target>` to patch any APK.
 - **`<patch name=...>`** — a named group of ops, the checkbox. `description` optional; names
   are unique (two of one name is an error). Its ops run in file order.
 - **`<return class method [sig] [value]/>`** — replace the method's whole body with a stub
-  that returns a constant. `class` is a Java name or a descriptor (`com.example.app.Debug`
+  that returns a constant. The method's own annotations (`.annotation` … `.end annotation`,
+  e.g. a `JavascriptInterface` bridge annotation, `Throws`, `Signature`) and its parameter
+  names and annotations (`.param` … `.end param`) are kept — only the code goes. `class` is a
+  Java name or a descriptor (`com.example.app.Debug`
   or `Lcom/example/app/Debug;`), `sig` is the exact `name(params)ret`; without `sig` every
   method of that name is stubbed, overloads included. `value` is typed by the method's own
   return type: `true` / `false` for `Z`, a number or `0x` hex for `B` `S` `C` `I` `J` (a
@@ -80,15 +85,18 @@ Everything about the format:
   several-line `to` (where would the rest of the line go?); a several-line `to` replaces a
   several-line `from`. A `from` no method has is an error.
 - **`<string name [config]>text</string>`** — set one string resource, like
-  `build --string name[@config]=value`. The text is the element's content.
+  `build --string name[@config]=value`. The text is the element's content, trimmed at both
+  ends: the newline before `</string>` is layout, not value. One op per string: a second
+  patch setting the same string is an error that names both patches.
 
 Class and method names in a bundle are the names in that smali text — the real ones in the
 DEX. The query commands (`methods`, `returns`, `decompile`) and the viewer show deobfuscated
 names for methods R8 renamed, which differ: check the spelling with `apkscope smali` first.
 
 XML entities (`&quot;`, `&amp;`, `&#10;` for a newline) work in attribute values and text.
-Unknown elements and attributes are errors that name their line, not no-ops — a typo'd bundle
-is refused, not half applied.
+Unknown elements and attributes, markup inside a `<string>`, text between a `<bundle>`'s or
+`<patch>`'s elements, and a second `<target>` are errors that name their line, not no-ops —
+a typo'd bundle is refused, not half applied.
 
 The whole bundle is applied before anything is written: a class that is not there, or a
 `from` that no method has, fails with nothing written.
@@ -101,9 +109,9 @@ The whole bundle is applied before anything is written: a class that is not ther
   class is what `apkscope smali` + `build --smali` are for.
 - No `<manifest>` or `<entry>` ops yet — they wrap what `build --manifest` / `--put` /
   `--delete` already do, and can be a small follow-up.
-- `<target>` `versionName` / `versionCode` are exact matches on what the manifest says; a
-  bundle cannot follow an app across versions by itself, and how bundles drift across many
-  versions of one app is not checked.
+- `<target>` `versionName` is an exact match on the manifest; `minVersionCode` /
+  `maxVersionCode` bound the range of builds a bundle is known to fit, not one exact build.
+  How bundles drift across many versions of one app is not checked.
 - Installing a patched split bundle (`.xapk` / `.apkm`) on a real device is not checked; the
   output is the patched base split alone.
 - The viewer applies a bundle but shows no dry-run "what would change" report yet — Apply

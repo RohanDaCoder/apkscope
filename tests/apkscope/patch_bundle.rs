@@ -160,3 +160,51 @@ fn refuses_an_attribute_written_twice() {
         "line 1: <target> has attribute package twice"
     );
 }
+
+/// One `<target>` per bundle: a second would silently replace the first.
+#[test]
+fn refuses_a_second_target() {
+    assert_eq!(
+        parse("<bundle><target package=\"a\"/><target package=\"b\"/></bundle>").unwrap_err(),
+        "line 1: a bundle has one <target>, this is a second"
+    );
+}
+
+/// `<string>` holds text, not markup: `A<b>B</b>` would land in the resource as `AB`.
+#[test]
+fn refuses_markup_inside_a_string() {
+    assert_eq!(
+        parse("<bundle><patch name=\"x\"><string name=\"s\">A<b>B</b></string></patch></bundle>")
+            .unwrap_err(),
+        "line 1: <string> has nothing inside, found <b>"
+    );
+}
+
+/// The element's content is the value, trimmed: the newline before `</string>` is how
+/// the bundle is laid out, not part of the resource.
+#[test]
+fn trims_a_string_value() {
+    let b = parse(
+        "<bundle><patch name=\"x\"><string name=\"s\">\n    the value\n  </string></patch></bundle>",
+    )
+    .unwrap();
+    match &b.patches[0].ops[0] {
+        Op::Str { value, .. } => assert_eq!(value, "the value"),
+        _ => panic!("not a string"),
+    }
+}
+
+/// Text between a `<bundle>`'s or `<patch>`'s elements is a stray typo: the format has
+/// no place for prose there.
+#[test]
+fn refuses_stray_text() {
+    assert_eq!(
+        parse("<bundle><target package=\"a\"/> stray words <patch name=\"x\"/></bundle>")
+            .unwrap_err(),
+        "line 1: <bundle> has no stray text, found \"stray words\""
+    );
+    assert_eq!(
+        parse("<bundle><patch name=\"x\"> stray </patch></bundle>").unwrap_err(),
+        "line 1: <patch> has no stray text, found \"stray\""
+    );
+}

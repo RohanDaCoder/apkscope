@@ -368,3 +368,78 @@ fn a_block_replace_edits_blocks_and_refuses_line_shape_mixes() {
     assert!(!std::path::Path::new(&refused).exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Two ops on one string: the second would silently win, so both patches are named.
+#[test]
+fn two_patches_on_one_string_is_an_error() {
+    let dir = std::env::temp_dir().join(format!("apkscope-patch-dup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    fixture(&dir);
+    let apk = dir.join("app.apk").to_str().unwrap().to_string();
+    let out = dir.join("out.apk").to_str().unwrap().to_string();
+    let bundle = dir.join("dup.xml");
+    std::fs::write(
+        &bundle,
+        br#"<bundle>
+  <patch name="One"><string name="app_name">First</string></patch>
+  <patch name="Two"><string name="app_name">Second</string></patch>
+</bundle>"#,
+    )
+    .unwrap();
+    let err = patch(&args(bundle.to_str().unwrap(), &apk, &out)).unwrap_err();
+    assert_eq!(
+        err,
+        "string \"app_name\" is set twice, by patch \"One\" and patch \"Two\""
+    );
+    assert!(!std::path::Path::new(&out).exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Every patch skipped is refused, like the viewer's greyed-out Apply: a re-signed APK
+/// with no edits is not a patch.
+#[test]
+fn every_patch_skipped_is_refused() {
+    let dir = std::env::temp_dir().join(format!("apkscope-patch-none-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    fixture(&dir);
+    let apk = dir.join("app.apk").to_str().unwrap().to_string();
+    let out = dir.join("out.apk").to_str().unwrap().to_string();
+    let bundle = dir.join("b.xml");
+    std::fs::write(
+        &bundle,
+        br#"<bundle><patch name="A"><return class="com.example.app.Debug" method="enabled" value="true"/></patch></bundle>"#,
+    )
+    .unwrap();
+    let mut a = args(bundle.to_str().unwrap(), &apk, &out);
+    a.skip = vec!["A".into()];
+    assert_eq!(
+        patch(&a).unwrap_err(),
+        "every patch is skipped: nothing to apply"
+    );
+    assert!(!std::path::Path::new(&out).exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A `<string>` the table does not have is refused with the patch that asked for it,
+/// not only the resource's name.
+#[test]
+fn a_missing_string_names_its_patch() {
+    let dir = std::env::temp_dir().join(format!("apkscope-patch-str-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    fixture(&dir);
+    let apk = dir.join("app.apk").to_str().unwrap().to_string();
+    let out = dir.join("out.apk").to_str().unwrap().to_string();
+    let bundle = dir.join("b.xml");
+    std::fs::write(
+        &bundle,
+        br#"<bundle><patch name="Label"><string name="not_there">X</string></patch></bundle>"#,
+    )
+    .unwrap();
+    let err = patch(&args(bundle.to_str().unwrap(), &apk, &out)).unwrap_err();
+    assert_eq!(
+        err,
+        "patch \"Label\": invalid resources: no string resource not_there in config \"\""
+    );
+    assert!(!std::path::Path::new(&out).exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

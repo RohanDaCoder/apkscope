@@ -178,12 +178,22 @@ impl App {
             .and_then(|t| crate::patch::parse(&t))
         {
             Ok(bundle) => {
-                let stem = std::path::Path::new(&self.path)
+                // the default output sits next to the input APK, not the viewer's
+                // working directory, so Apply writes where the user is looking
+                let apk = std::path::Path::new(&self.path);
+                let stem = apk
                     .file_stem()
                     .map_or("app".into(), |s| s.to_string_lossy().into_owned());
+                let out = apk
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .map_or_else(
+                        || format!("{stem}-patched.apk"),
+                        |d| d.join(format!("{stem}-patched.apk")).display().to_string(),
+                    );
                 self.patch_dlg = Some(PatchDlg {
                     picked: vec![true; bundle.patches.len()],
-                    out: format!("{stem}-patched.apk"),
+                    out,
                     path: f.display().to_string(),
                     bundle,
                 });
@@ -294,8 +304,8 @@ impl App {
             ];
             for (patch, on) in dlg.bundle.patches.iter().zip(&dlg.picked) {
                 if !on {
-                    args.push("--skip".into());
-                    args.push(patch.name.clone().into());
+                    // one argument: a patch named `-y` is a name, not a flag
+                    args.push(format!("--skip={}", patch.name).into());
                 }
             }
             self.cli_report("Patch", args);

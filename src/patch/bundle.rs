@@ -3,7 +3,7 @@
 //! format understands, so a typo is an error that names its line, not an edit that silently
 //! does nothing.
 
-use apkscope_core::markup::{Element, parse_xml};
+use apkscope_core::markup::{Element, Node, parse_xml};
 
 use super::target::Target;
 
@@ -84,7 +84,16 @@ pub fn parse(text: &str) -> Result<Bundle, String> {
     };
     for e in root.elements() {
         match e.name.as_str() {
-            "target" => bundle.target = Some(Target::parse(e)?),
+            "target" => {
+                // one target: a second would silently replace the first
+                if bundle.target.is_some() {
+                    return Err(format!(
+                        "line {}: a bundle has one <target>, this is a second",
+                        e.line
+                    ));
+                }
+                bundle.target = Some(Target::parse(e)?);
+            }
             "patch" => {
                 let p = Patch::parse(e)?;
                 // a name is how --only and --skip pick a patch, so two of one name is an error
@@ -101,6 +110,7 @@ pub fn parse(text: &str) -> Result<Bundle, String> {
             }
         }
     }
+    no_stray_text(&root)?;
     Ok(bundle)
 }
 
@@ -115,6 +125,7 @@ impl Patch {
         for c in e.elements() {
             p.ops.push(op(c)?);
         }
+        no_stray_text(e)?;
         Ok(p)
     }
 }
@@ -147,10 +158,14 @@ fn op(e: &Element) -> Result<Op, String> {
         }
         "string" => {
             only(e, &["name", "config"])?;
+            // the value is text, but markup inside it is not the resource's to take
+            no_children(e)?;
             Ok(Op::Str {
                 name: req(e, "name")?,
                 config: opt(e, "config")?,
-                value: e.text(),
+                // trimmed: the newline before `</string>` is how the element is laid
+                // out, not part of the value
+                value: e.text().trim().to_string(),
             })
         }
         _ => Err(format!(
@@ -198,6 +213,21 @@ pub(super) fn no_children(e: &Element) -> Result<(), String> {
         Some(c) => Err(format!(
             "line {}: <{}> has nothing inside, found <{}>",
             e.line, e.name, c.name
+        )),
+        None => Ok(()),
+    }
+}
+
+/// `<bundle>` and `<patch>` hold elements, not prose: text between them is a stray typo,
+/// an error that names its line. Whitespace between elements is layout and is fine.
+fn no_stray_text(e: &Element) -> Result<(), String> {
+    match e.children.iter().find_map(|n| match n {
+        Node::Text(t) if !t.trim().is_empty() => Some(t.trim().to_string()),
+        _ => None,
+    }) {
+        Some(t) => Err(format!(
+            "line {}: <{}> has no stray text, found {t:?}",
+            e.line, e.name
         )),
         None => Ok(()),
     }
