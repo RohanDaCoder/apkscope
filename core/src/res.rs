@@ -677,10 +677,13 @@ pub(crate) fn framework_constant(attr: &str, Value { ty, data }: Value) -> Optio
 /// The flags as the names that spell exactly them. Every name whose bits the value has is
 /// taken, then the ones the others already cover are out: `textPassword|textMultiLine`,
 /// not `text|textPassword|textMultiLine`. `None` when names cannot say the value: it stays
-/// the number it was.
+/// the number it was. Zero is the name of the entry whose value is zero, when there is one.
 fn flag_names(flags: &[(u32, &str)], data: u32) -> Option<String> {
     if data == 0 {
-        return flags.first().map(|(_, n)| n.to_string());
+        return flags
+            .iter()
+            .find(|(v, _)| *v == 0)
+            .map(|(_, n)| n.to_string());
     }
     let mut out: Vec<(u32, &str)> = flags
         .iter()

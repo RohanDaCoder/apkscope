@@ -126,6 +126,22 @@ fn framework_enum_and_flag_constants() {
         framework_constant("configChanges", dec(0x11, 0x201ff0)).as_deref(),
         None // 0x02000000 is no change the framework names
     );
+    // zero is only a name in a table that has a zero entry; `configChanges`,
+    // `foregroundServiceType` and `numeric` have none, so zero stays the number
+    assert_eq!(
+        framework_constant("configChanges", dec(0x11, 0)).as_deref(),
+        None
+    );
+    assert_eq!(
+        framework_constant("foregroundServiceType", dec(0x11, 0)).as_deref(),
+        None
+    );
+    assert_eq!(framework_constant("numeric", dec(0x11, 0)).as_deref(), None);
+    // a table with a zero entry names it
+    assert_eq!(
+        framework_constant("windowSoftInputMode", dec(0x11, 0)).as_deref(),
+        Some("stateUnspecified")
+    );
     // names can share bits: the ones the others cover go, and what is left spells the value
     assert_eq!(
         framework_constant("windowSoftInputMode", dec(0x11, 0x03)).as_deref(),
