@@ -168,7 +168,8 @@ Examples:
   (edit decoded/res/values/strings.xml or decoded/AndroidManifest.xml)
   apkscope build app.apk out.apk --res decoded/
 Also takes a folder decoded by apktool or APKEditor: changed and new files are applied,
-nothing is removed.";
+nothing is removed. An apktool folder's apktool.yml (versionInfo / sdkInfo) keeps the
+app's versionCode, versionName and SDK levels on the rebuilt manifest.";
 
 pub const BUILD: &str = "\
 Examples:
