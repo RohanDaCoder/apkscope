@@ -20,7 +20,7 @@ pub fn par<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
 /// Run `f(k)` on all cores, starting the `k`s in `order`; `sink(k, result)` runs on the calling
 /// thread in index order as soon as each result (and all before it) is in, so output can be
 /// written while later work still runs.
-fn par_sink<T: Send>(
+pub(crate) fn par_sink<T: Send>(
     order: &[usize],
     f: impl Fn(usize) -> T + Sync,
     mut sink: impl FnMut(usize, T),
