@@ -94,7 +94,7 @@ pub fn hermes(a: &HermesArgs) -> Result<(), String> {
 }
 
 #[cfg(feature = "hermes")]
-fn decompile(b: &Bundle, function: Option<usize>) -> Result<(), String> {
+fn decompile(b: &Bundle, function: Option<u32>) -> Result<(), String> {
     // the decompiler recurses deeply and uses rayon workers: give both large stacks
     hbc_decomp::configure_thread_pool();
     cli::run_big_stack(|| {
@@ -112,7 +112,7 @@ fn decompile(b: &Bundle, function: Option<usize>) -> Result<(), String> {
 }
 
 #[cfg(not(feature = "hermes"))]
-fn decompile(b: &Bundle, function: Option<usize>) -> Result<(), String> {
+fn decompile(b: &Bundle, function: Option<u32>) -> Result<(), String> {
     let bin = external_decompiler()?;
     let file = b.name.rsplit('/').next().unwrap_or("bundle");
     let hbc =

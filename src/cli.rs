@@ -738,7 +738,7 @@ pub struct HermesArgs {
     pub bundle: Option<String>,
     /// decompile one function by index
     #[arg(long, value_name = "N")]
-    pub function: Option<usize>,
+    pub function: Option<u32>,
 }
 
 #[derive(Args)]
