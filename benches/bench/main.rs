@@ -20,12 +20,15 @@
 //! `scripts/preview-pr.sh`), and any `--tool` binaries found on PATH. Rows are the case
 //! set `BENCHMARKS.md` reports: `info`, `classes`, `strings`, `decompile` (one class),
 //! `smali` (one class), `build`, and the whole-APK row. Every cell is `time ± noise,
-//! peak RSS`: the median of `--runs` cold runs (`-q --no-cache`) with its noise — half
-//! the span of those runs — beside it, so a reader sees how far the runs moved; times
-//! below a second print in milliseconds, above it in seconds. With two columns or more,
-//! the Δ column judges every other column against the first: `within noise` while the
-//! medians' gap is at most the two cells' `±` (the runs' spans overlap), else `faster`
-//! or `slower` (#91: a difference inside the noise is not a difference).
+//! peak RSS`: the median of `--runs` cold runs (`-q --no-cache`) with its noise — their
+//! spread scaled to a standard error of the median, which neither grows with the run
+//! count nor is set by one outlier alone — beside it, so a reader sees how far the
+//! runs moved; times below a second print in milliseconds, above it in seconds. The
+//! rounds interleave — run 1 of every column, then run 2 — so thermal or background
+//! drift lands on both sides of a comparison, not on one column. With two columns or
+//! more, the Δ column judges every other column against the first: `within noise`
+//! while the medians' gap is within about twice the two cells' `±` added, else
+//! `faster` or `slower` (#91: a difference inside the noise is not a difference).
 //!
 //! `--hash` adds an output-equivalence check: each run's stdout — for `build`, the
 //! rebuilt APK's entry list and CRCs — is digested with SHA-256, and when several refs

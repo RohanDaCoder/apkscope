@@ -1,7 +1,8 @@
-//! The run loops: every case against every column, `--runs` times, folded into
-//! [`Cell`] medians with their noise — half the span of the runs. This is the only
-//! place that decides what a cell records; cases and columns arrive as data, so the
-//! loop never changes when either grows.
+//! The run loops: every case against every column, `--runs` times, the rounds
+//! interleaved — round 1 of every column, then round 2 — and folded into [`Cell`]
+//! medians with their noise, the runs' spread scaled to a standard error of the
+//! median. This is the only place that decides what a cell records; cases and columns
+//! arrive as data, so the loop never changes when either grows.
 
 use std::{
     fs,
@@ -18,9 +19,9 @@ use crate::util::slug;
 pub(crate) struct Cell {
     /// median wall time over the successful runs
     pub(crate) median_s: Option<f64>,
-    /// half the span of the successful runs' wall times — the cell's noise, printed as
-    /// the `±` beside the median. `None` when fewer than two runs succeeded: one run
-    /// says nothing about spread
+    /// the successful runs' spread scaled to a standard error of their median — the
+    /// cell's noise, printed as the `±` beside the median. `None` when fewer than
+    /// two runs succeeded: one run says nothing about spread
     pub(crate) noise_s: Option<f64>,
     /// median peak RSS over the successful runs, in bytes
     pub(crate) peak_rss: Option<u64>,
@@ -104,10 +105,27 @@ pub(crate) fn measure(
         );
         let mut case_benches = Vec::new();
         for def in &cases {
-            let mut cells = Vec::new();
-            for col in columns {
-                cells.push(measure_cell(opts, repo, def, col, apk, class.as_deref()));
+            // the rounds are interleaved — round 1 of every column, then round 2 — so
+            // thermal or background drift during a case spreads over both sides of
+            // the comparison instead of landing on the column that ran its rounds last
+            let mut plans: Vec<Plan> = columns
+                .iter()
+                .map(|col| plan_cell(repo, def, col, apk, class.as_deref()))
+                .collect();
+            for _ in 0..opts.runs {
+                for plan in &mut plans {
+                    if let Plan::Runs(runs) = plan {
+                        runs.run_round(opts, def);
+                    }
+                }
             }
+            let cells = plans
+                .into_iter()
+                .map(|plan| match plan {
+                    Plan::Runs(runs) => runs.finish(opts, def, apk),
+                    Plan::Done(cell) => cell,
+                })
+                .collect();
             case_benches.push(CaseBench { def, cells });
         }
         results.push(ApkBench {
@@ -119,33 +137,55 @@ pub(crate) fn measure(
     Ok(results)
 }
 
-fn measure_cell(
-    opts: &Opts,
+/// A column's cell, either pending its runs or already decided: the `--tool` rows
+/// (`absent`) and the no-class rows never spawn a process.
+enum Plan<'a> {
+    Runs(CellRuns<'a>),
+    Done(Cell),
+}
+
+/// One cell's pending runs: what to spawn and what the runs said so far, kept per
+/// column so the rounds can interleave.
+struct CellRuns<'a> {
+    /// the column, for its binary and its name in the warnings
+    col: &'a Column,
+    args: Vec<String>,
+    cwd: Option<PathBuf>,
+    /// the rebuilt APK, whose entry list the `build` case hashes
+    out_apk: PathBuf,
+    times: Vec<f64>,
+    rss: Vec<u64>,
+    hash: Option<String>,
+    fail: Option<String>,
+    failed_runs: usize,
+}
+
+fn plan_cell<'a>(
     repo: &Path,
     def: &CaseDef,
-    col: &Column,
+    col: &'a Column,
     apk: &Path,
     class: Option<&str>,
-) -> Cell {
+) -> Plan<'a> {
     if !col.is_apkscope() && def.apkscope_only {
-        return Cell {
+        return Plan::Done(Cell {
             median_s: None,
             noise_s: None,
             peak_rss: None,
             hash: None,
             err: None,
             absent: true,
-        };
+        });
     }
     if def.needs_class && class.is_none() {
-        return Cell {
+        return Plan::Done(Cell {
             median_s: None,
             noise_s: None,
             peak_rss: None,
             hash: None,
             err: None,
             absent: false,
-        };
+        });
     }
     // every column gets its own scratch dir: tools may drop files next to their output
     // (`jadx app.apk` writes an `app/` folder), and `build` writes out.apk per column
@@ -168,76 +208,92 @@ fn measure_cell(
     let (args, cwd) = if col.is_apkscope() {
         (def.argv(&input), None)
     } else {
-        (vec![apk.display().to_string()], Some(out_dir.as_path()))
+        (vec![apk.display().to_string()], Some(out_dir))
     };
-    let mut times: Vec<f64> = Vec::new();
-    let mut rss: Vec<u64> = Vec::new();
-    let mut hash = None;
-    let mut fail = None;
-    let mut failed_runs = 0;
-    for _ in 0..opts.runs {
-        match run_once(&col.exe, &args, cwd) {
+    Plan::Runs(CellRuns {
+        col,
+        args,
+        cwd,
+        out_apk,
+        times: Vec::new(),
+        rss: Vec::new(),
+        hash: None,
+        fail: None,
+        failed_runs: 0,
+    })
+}
+
+impl CellRuns<'_> {
+    /// One round: one run of this cell's column.
+    fn run_round(&mut self, opts: &Opts, def: &CaseDef) {
+        match run_once(&self.col.exe, &self.args, self.cwd.as_deref()) {
             Ok(ro) if ro.exit == 0 => {
-                times.push(ro.seconds);
+                self.times.push(ro.seconds);
                 if let Some(b) = ro.peak_rss {
-                    rss.push(b);
+                    self.rss.push(b);
                 }
-                if opts.hash && hash.is_none() {
+                if opts.hash && self.hash.is_none() {
                     // a failed digest disables the comparison for this cell (hash stays
                     // None) instead of failing the run that produced the output
                     let digest = if def.id == "build" {
-                        apk_digest(&out_apk)
+                        apk_digest(&self.out_apk)
                     } else {
                         Ok(digest_hex(&ro.stdout))
                     };
-                    hash = match digest {
+                    self.hash = match digest {
                         Ok(h) => Some(h),
                         Err(e) => {
-                            eprintln!("warning: {} on {}: {e}", def.label, col.name);
+                            eprintln!("warning: {} on {}: {e}", def.label, self.col.name);
                             None
                         }
                     };
                 }
             }
             Ok(ro) => {
-                failed_runs += 1;
-                fail = Some(fail_msg(ro.exit, &ro.stderr));
+                self.failed_runs += 1;
+                self.fail = Some(fail_msg(ro.exit, &ro.stderr));
             }
             Err(e) => {
-                failed_runs += 1;
-                fail = Some(e);
+                self.failed_runs += 1;
+                self.fail = Some(e);
             }
         }
     }
-    if failed_runs > 0 {
-        // a partially failed cell still reports the median of its successful runs, but
-        // never silently
-        eprintln!(
-            "warning: {failed_runs}/{} runs failed for {} — {} on {}: {}",
-            opts.runs,
-            col.name,
-            def.label,
-            apk.display(),
-            fail.as_deref().unwrap_or("?")
-        );
-    }
-    if times.is_empty() {
-        return Cell {
-            median_s: None,
-            noise_s: None,
-            peak_rss: None,
-            hash,
-            err: fail,
+
+    /// The cell after all its rounds: medians, noise, and the warnings a partial or
+    /// total failure prints, never silently.
+    fn finish(self, opts: &Opts, def: &CaseDef, apk: &Path) -> Cell {
+        if self.failed_runs > 0 {
+            eprintln!(
+                "warning: {}/{} runs failed for {} — {} on {}: {}",
+                self.failed_runs,
+                opts.runs,
+                self.col.name,
+                def.label,
+                apk.display(),
+                self.fail.as_deref().unwrap_or("?")
+            );
+        }
+        if self.times.is_empty() {
+            return Cell {
+                median_s: None,
+                noise_s: None,
+                peak_rss: None,
+                hash: self.hash,
+                err: self.fail,
+                absent: false,
+            };
+        }
+        let mut times = self.times;
+        let mut rss = self.rss;
+        Cell {
+            median_s: median_f64(&mut times),
+            noise_s: noise(&times),
+            peak_rss: median_u64(&mut rss),
+            hash: self.hash,
+            err: None,
             absent: false,
-        };
-    }
-    Cell {
-        median_s: median_f64(&mut times),
-        noise_s: half_range(&times),
-        peak_rss: median_u64(&mut rss),
-        hash,
-        err: None,
-        absent: false,
+        }
     }
 }
 
@@ -302,19 +358,20 @@ fn median_f64(v: &mut [f64]) -> Option<f64> {
     Some(v[v.len() / 2])
 }
 
-/// Half the span of the runs — the noise a cell carries beside its median. Two cells'
-/// `±` added is the gap their medians may sit apart with the runs' spans still
-/// overlapping; a gap that size is noise, not a performance change (#91).
-pub(crate) fn half_range(v: &[f64]) -> Option<f64> {
+/// The runs' spread scaled to a standard error of their median: the median absolute
+/// deviation (its 1.4826 multiple is the sigma-equivalent) times 1.25 / sqrt(n), the
+/// median's own finite-sample error. Unlike half the span it does not grow with the
+/// run count, and one outlier cannot set it alone; a gap between two medians is only
+/// a change once it clears about twice their errors added (#91).
+pub(crate) fn noise(v: &[f64]) -> Option<f64> {
     if v.len() < 2 {
         return None;
     }
-    let (lo, hi) = v
-        .iter()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| {
-            (lo.min(x), hi.max(x))
-        });
-    Some((hi - lo) / 2.0)
+    let mut sorted = v.to_vec();
+    let med = median_f64(&mut sorted)?;
+    let mut devs: Vec<f64> = v.iter().map(|x| (x - med).abs()).collect();
+    let mad = median_f64(&mut devs)?;
+    Some(1.4826 * mad * 1.25 / (v.len() as f64).sqrt())
 }
 
 fn median_u64(v: &mut [u64]) -> Option<u64> {

@@ -74,10 +74,11 @@ pub(crate) struct Opts {
     #[arg(long, value_name = "CLASS")]
     pub(crate) class: Option<String>,
 
-    /// assert the harness's own arithmetic — the noise halves, the `±` formatting,
+    /// assert the harness's own arithmetic — the noise figures, the `±` formatting,
     /// the verdicts — and exit; no APK, no runs, no builds. The bench target is a
     /// `harness = false` binary CI only compiles, never runs, so its math has no
-    /// `cargo test` to live in; this flag is that test
+    /// `cargo test` to live in; this flag is that test. A failure prints both
+    /// sides and exits non-zero
     #[arg(long, hide = true)]
     pub(crate) selftest: bool,
 

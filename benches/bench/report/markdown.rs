@@ -37,16 +37,19 @@ pub(super) fn emit(bench: &Bench) -> Result<(), String> {
             .join(" · ")
     );
     println!(
-        "Median of {} runs; apkscope runs are cold (`-q --no-cache`); cells are wall time ± noise \
-         (half the span of the runs, printed when a cell ran twice or more), peak RSS. \
-         The whole-APK row: `apkscope decompile <apk>` for apkscope, `<tool> <apk>` for tools.",
+        "Median of {} interleaved runs (run 1 of every column, then run 2, so drift lands \
+         on both sides); apkscope runs are cold (`-q --no-cache`); cells are wall time ± \
+         noise (the runs' spread scaled to a standard error of the median, printed when \
+         a cell ran twice or more), peak RSS. The whole-APK row: `apkscope decompile \
+         <apk>` for apkscope, `<tool> <apk>` for tools.",
         bench.opts.runs
     );
     if bench.columns.len() > 1 {
         println!(
             "Δ column: each other column judged against `{}` — `within noise` while the \
-             medians' gap is at most the two cells' `±` (the runs' spans overlap), else \
-             `faster`/`slower`; `noise unknown` when a side ran once.",
+             medians' gap is within about twice the two cells' `±` added (each is a \
+             standard error of that median), else `faster`/`slower`; `noise unknown` \
+             when a side ran once.",
             bench.columns[0].name
         );
     }

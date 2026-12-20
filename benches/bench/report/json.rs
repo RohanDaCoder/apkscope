@@ -1,7 +1,7 @@
 //! `--format json`: the same measurements machine-readably — per column: name, exe,
 //! commit sha and dirty flag (built refs) or `--version` line (`--bin`), plus the
-//! machine line; per cell: median seconds, noise seconds (half the span of the runs),
-//! peak RSS bytes, digest, error.
+//! machine line; per cell: median seconds, noise seconds (the median's standard
+//! error), peak RSS bytes, digest, error.
 
 use serde_json::json;
 
