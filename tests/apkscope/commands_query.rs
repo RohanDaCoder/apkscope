@@ -1,8 +1,9 @@
-/// The parallel whole-APK decompile writes the same bytes as a plain sequential walk of
-/// the same DEX files: two files, one class defined in both (the walk prints both), an
-/// inner class with its outer (skipped — printed inside its outer) and one without
-/// (printed alone). Whatever the walk writes, the widened version must match byte for
-/// byte.
+/// The parallel whole-APK walk writes the same bytes as a plain sequential walk of the
+/// same DEX files: two files, one class defined in both (the walk prints both), an inner
+/// class with its outer (skipped — printed inside its outer) and one without (printed
+/// alone). Drives `decompile_walk` on assembled DEX files directly, so no process-wide
+/// state (imports, notes, the inline-decryption DEX set) is touched: the other tests own
+/// that.
 #[test]
 fn whole_apk_decompile_matches_the_sequential_walk() {
     let hello = r#"
@@ -57,37 +58,25 @@ fn whole_apk_decompile_matches_the_sequential_walk() {
 "#;
     let dex1 = apkscope_core::smali::assemble(&[hello, inner], *b"035").unwrap();
     let dex2 = apkscope_core::smali::assemble(&[other, lone_inner], *b"035").unwrap();
-
-    let dir = std::env::temp_dir().join(format!("apkscope_decomp_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let apk = dir.join("app.apk");
-    {
-        use std::io::Write as _;
-        let mut w = zip::ZipWriter::new(std::fs::File::create(&apk).unwrap());
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        for (name, dex) in [("classes.dex", &dex1), ("classes2.dex", &dex2)] {
-            w.start_file(name, opts).unwrap();
-            w.write_all(dex).unwrap();
-        }
-        w.finish().unwrap();
-    }
+    // 'static, the way `decompile_into` leaks the inflated files
+    let raw: &'static [Vec<u8>] = Box::leak(vec![dex1, dex2].into_boxed_slice());
+    let dexes: Vec<crate::dex::Dex<'static>> = raw
+        .iter()
+        .filter_map(|b| crate::dex::Dex::parse(b).ok())
+        .collect();
 
     let mut got = Vec::new();
-    super::decompile_into(&apk.display().to_string(), None, false, &mut got).unwrap();
+    super::decompile_walk(&dexes, &mut got);
 
-    // the same walk, one class at a time in DEX and class order; the globals
-    // `decompile_into` set (imports, inline-decryption DEX set) serve this walk too,
-    // as they would inside it
+    // the same walk, one class at a time in DEX and class order
     let mut expected = Vec::new();
-    for d in [&dex1, &dex2] {
-        let dx = crate::dex::Dex::parse(d).unwrap();
+    for dx in &dexes {
         let nest = dx.nesting();
         for (c, parent) in nest.parent.iter().enumerate() {
             if parent.is_some() {
                 continue; // printed inside its outer class
             }
-            match crate::java::class(&dx, c) {
+            match crate::java::class(dx, c) {
                 Ok(s) => expected.extend_from_slice(format!("{s}\n").as_bytes()),
                 Err(e) => {
                     expected.extend_from_slice(format!("/* class {c} failed: {e} */\n").as_bytes())
@@ -101,5 +90,4 @@ fn whole_apk_decompile_matches_the_sequential_walk() {
         "the parallel walk changed the output"
     );
     assert!(got.len() > 100, "the walk wrote nothing worth comparing");
-    let _ = std::fs::remove_dir_all(&dir);
 }

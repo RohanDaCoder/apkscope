@@ -364,51 +364,55 @@ fn decompile_into(
             }
         }
     } else {
-        // every top-level class of every DEX, in runtime order (inner classes print inside
-        // their outer class; a class defined twice prints twice, as the walk always did).
-        // The classes decompile in parallel and reach the writer in walk order, so the
-        // output bytes stay the same; a block bounds how many finished texts may wait for
-        // their turn — the RAM the whole run adds over the sequential walk
-        const BLOCK: usize = 64;
-        let per_dex: Vec<Vec<(usize, usize)>> = crate::pool::get().install(|| {
-            use rayon::prelude::*;
-            dexes
-                .par_iter()
-                .enumerate()
-                .map(|(d, dx)| {
-                    dx.nesting()
-                        .parent
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, parent)| parent.is_none())
-                        .map(|(c, _)| (d, c))
-                        .collect()
-                })
-                .collect()
-        });
-        let jobs: Vec<(usize, usize)> = per_dex.concat();
-        for block in jobs.chunks(BLOCK) {
-            let order: Vec<usize> = (0..block.len()).collect();
-            quick::par_sink(
-                &order,
-                |k| {
-                    let (d, c) = block[k];
-                    match crate::java::class(&dexes[d], c) {
-                        Ok(s) => s,
-                        Err(e) => format!("/* class {c} failed: {e} */"),
-                    }
-                },
-                |_, text| {
-                    let _ = writeln!(out, "{text}");
-                },
-            );
-        }
-        found = !jobs.is_empty();
+        decompile_walk(&dexes, out);
     }
     let _ = out.flush();
     match class {
         Some(c) if !found => Err(format!("class {c} not found")),
         _ => Ok(()),
+    }
+}
+
+/// Every top-level class of every DEX, in runtime order (inner classes print inside their
+/// outer class; a class defined twice prints twice, as the walk always did). The classes
+/// decompile in parallel and reach the writer in walk order, so the output bytes stay the
+/// same; a block bounds how many finished texts may wait for their turn — the RAM the
+/// whole run adds over the sequential walk. Split from `decompile_into` so a test can
+/// drive it on assembled DEX files without touching process-wide state.
+fn decompile_walk(dexes: &[crate::dex::Dex<'static>], out: &mut dyn std::io::Write) {
+    const BLOCK: usize = 64;
+    let per_dex: Vec<Vec<(usize, usize)>> = crate::pool::get().install(|| {
+        use rayon::prelude::*;
+        dexes
+            .par_iter()
+            .enumerate()
+            .map(|(d, dx)| {
+                dx.nesting()
+                    .parent
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, parent)| parent.is_none())
+                    .map(|(c, _)| (d, c))
+                    .collect()
+            })
+            .collect()
+    });
+    let jobs: Vec<(usize, usize)> = per_dex.concat();
+    for block in jobs.chunks(BLOCK) {
+        let order: Vec<usize> = (0..block.len()).collect();
+        quick::par_sink(
+            &order,
+            |k| {
+                let (d, c) = block[k];
+                match crate::java::class(&dexes[d], c) {
+                    Ok(s) => s,
+                    Err(e) => format!("/* class {c} failed: {e} */"),
+                }
+            },
+            |_, text| {
+                let _ = writeln!(out, "{text}");
+            },
+        );
     }
 }
 
