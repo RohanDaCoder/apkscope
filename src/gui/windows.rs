@@ -220,7 +220,16 @@ impl App {
             };
             if let Some(out) = rfd::FileDialog::new()
                 .set_file_name(out_name)
-                .add_filter("APK, split bundle", &session::INPUTS)
+                // the filter offers what the source can build: a bundle saves as one,
+                // a plain APK as an APK — not every extension apkscope can open
+                .add_filter(
+                    if bundle { "Split bundle" } else { "APK" },
+                    if bundle {
+                        &["xapk", "apks", "apkm"][..]
+                    } else {
+                        &["apk"][..]
+                    },
+                )
                 .save_file()
             {
                 let out_is_bundle = {
@@ -232,6 +241,13 @@ impl App {
                 if bundle && !out_is_bundle {
                     self.toast(format!(
                         "{} is a bundle of APKs: name the output .xapk, .apks or .apkm so its splits are kept",
+                        st.path
+                    ));
+                    return;
+                }
+                if !bundle && out_is_bundle {
+                    self.toast(format!(
+                        "{} is a plain APK: name the output .apk, not a bundle extension",
                         st.path
                     ));
                     return;
@@ -261,7 +277,9 @@ impl App {
                         if !smali_srcs.is_empty() {
                             smali::inject(&file, &smali_srcs, &mut edits)?;
                         }
-                        let (size, check) = if out_is_bundle {
+                        // by the source, like `build`: a plain APK never takes the bundle
+                        // path, whatever the output is named
+                        let (size, check) = if bundle {
                             let (size, _apks, lines) =
                                 crate::export::write_bundle(&src, &file, &edits, &out, Some(&key))?;
                             (size, lines.join("; "))

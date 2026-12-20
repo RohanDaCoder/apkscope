@@ -181,6 +181,7 @@ Examples:
   apkscope build app.apk out.apk --ks release.jks --ks-pass pass:secret --ks-alias key0
   apkscope build app.apk out.apk --ks release.p12 --ks-pass env:KS_PASS
   apkscope build app.apk out.apk --key k.pk8 --cert c.crt
+  apkscope build app.xapk out.xapk                   a split bundle: every split kept, re-signed
 Without a key it signs with apkscope's own debug key. --ks-pass takes pass:TEXT, env:VAR or
 file:PATH. Keystores: JKS and PKCS#12 (.jks, .keystore, .p12, .pfx).
 No zipalign or apksigner needed: build does both. Then: apkscope verify out.apk;

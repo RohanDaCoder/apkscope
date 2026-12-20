@@ -19,8 +19,10 @@ fn bundle_build_needs_a_bundle_output() {
 /// A bundle output with a bundle input builds; a plain `.apk` input stays a plain build.
 #[test]
 fn bundle_output_accepted_for_bundles_only() {
-    let cli =
-        Cli::try_parse_from(["apkscope", "build", "app.xapk", "out.xapk"]).expect("should parse");
+    // --no-sign: the default debug key must not be created in the profile / %APPDATA%
+    // as a side effect of a test that only checks the argument handling
+    let cli = Cli::try_parse_from(["apkscope", "build", "app.xapk", "out.xapk", "--no-sign"])
+        .expect("should parse");
     let crate::cli::Cmd::Build(a) = cli.cmd.expect("a subcommand") else {
         panic!("expected build");
     };

@@ -538,6 +538,11 @@ Nothing is signed unless you call `sign`. Fallible functions return `apkscope_co
   files go at the end of the zip, so Java's streaming `JarInputStream` reports them missing;
   `jarsigner -verify` and Android's verifier (which read the central directory) accept them. Not
   yet installed on an Android 5-6 device. Keystores: RSA keys in JKS or PKCS#12 (not JCEKS, not EC).
+- `build` on a split bundle (`.xapk` / `.apks` / `.apkm`) rebuilds it whole — every APK re-signed —
+  but the bundle's `manifest.json` is copied unchanged: after a `--manifest` edit to the package or
+  `versionCode` it is stale, and the splits' own manifests still say the old values. Building
+  `bundle.xapk` to a plain `.apk` name is refused (it used to write the base split alone), so
+  scripts and MCP callers that did that now get an error.
 - Assets: text files and a Hermes bundle's string table are searched; Hermes bytecode itself is not
   disassembled, and archives inside assets (Firefox's `omni.ja`) are not opened. The Hermes reader
   is checked on bundles built for its tests, not yet on a real React Native app.

@@ -453,13 +453,11 @@ pub fn write_bundle(
                     drop(out);
                     drop(e);
                     let built_apk = stage.join(format!("split{i}.built.apk"));
-                    write_signed(
-                        src.to_str().ok_or("the temp dir is not UTF-8")?,
-                        &Default::default(),
-                        &built_apk,
-                        key,
-                        v1,
-                    )?;
+                    let staged = src.to_str().ok_or("the temp dir is not UTF-8")?;
+                    write_signed(staged, &Default::default(), &built_apk, key, v1)
+                        // the error names the staged copy; the reader knows the entry,
+                        // not the temp dir
+                        .map_err(|e| e.replace(staged, &name))?;
                     let path = built_apk.display().to_string();
                     for l in apkscope_core::apksign::verify(&path)? {
                         lines.push(format!("{name}: {l}"));
@@ -491,8 +489,15 @@ pub fn write_bundle(
     drop(zip);
     match built {
         Ok((size, apks, lines)) => {
-            std::fs::rename(&part, output).map_err(|e| format!("{}: {e}", output.display()))?;
+            // clean up before the rename's error returns: on Windows the rename fails
+            // when the output is open in another program, and a staged copy of every
+            // split must not stay behind it
+            let renamed = std::fs::rename(&part, output);
+            if renamed.is_err() {
+                let _ = std::fs::remove_file(&part);
+            }
             let _ = std::fs::remove_dir_all(&stage);
+            renamed.map_err(|e| format!("{}: {e}", output.display()))?;
             Ok((size, apks, lines))
         }
         Err(e) => {
