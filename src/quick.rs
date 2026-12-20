@@ -35,6 +35,15 @@ fn par_sink<T: Send>(
     let slots: Mutex<Vec<Option<std::thread::Result<T>>>> =
         Mutex::new((0..n).map(|_| None).collect());
     let ready = Condvar::new();
+    // a pool worker parked in the consume loop below cannot also run the spawned tasks,
+    // and on a one-thread pool nothing else can either: called from inside the pool, the
+    // order is trivially kept by running inline
+    if rayon::current_thread_index().is_some() {
+        for (k, &task) in order.iter().enumerate() {
+            sink(k, f(task));
+        }
+        return;
+    }
     crate::pool::get().in_place_scope(|s| {
         let workers = crate::pool::get().current_num_threads().min(n);
         for _ in 0..workers {
