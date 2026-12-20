@@ -56,6 +56,7 @@ fn dispatch(cmd: Cmd, deobf: bool) -> Result<(), String> {
         Dump(a) => misc::dump(&a),
         Il2cpp(a) => il2cpp::il2cpp(&a),
         Flutter(a) => flutter::flutter(&a),
+        Hermes(a) => hermes::hermes(&a),
         Scan(a) => flutter::scan(&a, deobf),
         Decrypt(a) => flutter::decrypt(&a),
         Rename(a) => edit::rename(&a),
@@ -81,6 +82,7 @@ fn dispatch(cmd: Cmd, deobf: bool) -> Result<(), String> {
 mod build;
 pub(crate) mod edit;
 mod flutter;
+mod hermes;
 mod il2cpp;
 mod lookup;
 mod map;

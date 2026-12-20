@@ -224,6 +224,12 @@ Examples:
   apkscope flutter app.apk --api             hosts, routes and model fields
   apkscope flutter app.xapk --strings        every string of libapp.so (bundles read their splits)";
 
+pub const HERMES: &str = "\
+Examples:
+  apkscope hermes app.apk                        React Native JavaScript from the Hermes bundle
+  apkscope hermes app.apk --function 12         one function only
+  apkscope hermes app.apk --bundle business.bundle   when there is more than one bundle";
+
 pub const SCAN: &str = "\
 Examples:
   apkscope scan app.apk                       endpoints, secrets, HTTP calls, weak crypto: leads to check

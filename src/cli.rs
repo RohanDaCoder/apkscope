@@ -406,6 +406,9 @@ pub enum Cmd {
     /// Flutter apps: Dart snapshot, native libs, recovered tree
     #[command(name = "flutter", after_help = crate::examples::FLUTTER)]
     Flutter(FlutterArgs),
+    /// React Native apps: Hermes bundles in assets/, decompiled to JavaScript
+    #[command(name = "hermes", after_help = crate::examples::HERMES)]
+    Hermes(HermesArgs),
     /// security quick-scan
     #[command(name = "scan", after_help = crate::examples::SCAN)]
     Scan(ScanArgs),
@@ -724,6 +727,18 @@ pub struct FlutterArgs {
     /// every string of libapp.so
     #[arg(long = "strings")]
     pub strings: bool,
+}
+
+#[derive(Args)]
+pub struct HermesArgs {
+    /// .apk with a Hermes (React Native) bundle in assets/
+    pub apk: String,
+    /// decompile this bundle, a name fragment (default: the first found)
+    #[arg(long, value_name = "NAME")]
+    pub bundle: Option<String>,
+    /// decompile one function by index
+    #[arg(long, value_name = "N")]
+    pub function: Option<usize>,
 }
 
 #[derive(Args)]

@@ -25,6 +25,9 @@ serde_json = "1"
 # to verify release checksums, so this adds no new external code
 sha2 = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+# optional, `hermes` feature: in-process Hermes (React Native) decompilation for the
+# `hermes` command; off by default (docs/experiments/hermes-decomp.md measures the cost)
+hbc-decomp = { git = "https://github.com/SymbioticSec/hermes-decomp", tag = "v0.2.4", optional = true }
 
 [[bin]]
 name = "apkscope"
@@ -44,6 +47,9 @@ harness = false
 # the native viewer; `cargo build --release --no-default-features` gives the CLI + MCP server only
 default = ["gui"]
 gui = ["dep:eframe", "dep:rfd"]
+# in-process Hermes (React Native) decompilation in `hermes`; without it the command
+# reports the bundles and decompiles through an external hermes-decomp binary
+hermes = ["dep:hbc-decomp"]
 
 [profile.release]
 lto = true
