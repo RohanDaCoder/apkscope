@@ -8,9 +8,18 @@
 //! effort, like the rest of the harness: whatever cannot be read drops out of the line
 //! instead of failing the bench.
 
-use std::{fs, process::Command};
+use std::{
+    fs,
+    process::Command,
+    time::{Duration, Instant},
+};
 
 use serde_json::{Value, json};
+
+/// How long a hardware probe may take. The probes normally finish in well under a second,
+/// but a loaded or misbehaving WMI can stall one; past this its values drop out of the
+/// report instead of hanging the bench after all the measuring is done.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What one bench ran on. Only [`os`](Self::os) is always known: a container may hide the
 /// CPU model, a VM its RAM, and a table that says less is still true.
@@ -24,7 +33,7 @@ pub(crate) struct Hardware {
     /// total physical memory, in bytes
     pub(crate) ram: Option<u64>,
     /// the OS with its marketing name: `Ubuntu 24.04 LTS`, `macOS 15.1`,
-    /// `Windows 11 (build 22631)`
+    /// `Windows (build 22631)`
     pub(crate) os: String,
 }
 
@@ -41,7 +50,8 @@ impl Hardware {
         }
     }
 
-    /// One line for a report footer: `i7-10850H · 6 cores / 12 threads · 32 GB · Windows 11`.
+    /// One line for a report footer: `i7-10850H · 6 cores / 12 threads · 32 GB ·
+    /// Windows (build 22631)`.
     pub(crate) fn line(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if let Some(cpu) = &self.cpu {
@@ -136,24 +146,67 @@ fn macos_resources() -> (Option<u32>, Option<u32>, Option<u64>) {
 
 fn windows_resources() -> (Option<u32>, Option<u32>, Option<u64>) {
     // one PowerShell start for all three: `wmic` is deprecated and missing from newer
-    // Windows 11 builds, the CIM classes are in every supported one
-    let script = "(Get-CimInstance Win32_Processor | Measure-Object NumberOfCores -Sum).Sum; \
-                  (Get-CimInstance Win32_Processor | Measure-Object \
-                   NumberOfLogicalProcessors -Sum).Sum; \
-                  (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory";
-    let lines = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output()
-        .ok()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let num = |i: usize| lines.get(i).and_then(|v| v.trim().parse::<u64>().ok());
-    (num(0).map(|v| v as u32), num(1).map(|v| v as u32), num(2))
+    // Windows 11 builds, the CIM classes are in every supported one. Each value is
+    // named in the output, so a query that fails does not shift the others' slots
+    let script = "\"cores=$((Get-CimInstance Win32_Processor | Measure-Object NumberOfCores -Sum).Sum)\"; \
+                  \"threads=$((Get-CimInstance Win32_Processor | Measure-Object \
+                   NumberOfLogicalProcessors -Sum).Sum)\"; \
+                  \"ram=$((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory)\"";
+    let lines = timed_output(Command::new("powershell").args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        script,
+    ]))
+    .map(|o| {
+        String::from_utf8_lossy(&o)
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    (
+        keyed_number(&lines, "cores").map(|v| v as u32),
+        keyed_number(&lines, "threads").map(|v| v as u32),
+        keyed_number(&lines, "ram"),
+    )
+}
+
+/// A `key=value` line's number, of the key's own line: `cores=6`. A query that failed
+/// leaves `cores=` behind, which parses as nothing and drops out without moving the
+/// other values' slots.
+fn keyed_number(lines: &[String], key: &str) -> Option<u64> {
+    lines.iter().find_map(|l| {
+        l.strip_prefix(key)
+            .and_then(|v| v.strip_prefix('='))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    })
+}
+
+/// The command's stdout, or `None` when it does not finish within [`PROBE_TIMEOUT`].
+/// The output is a handful of bytes, so the pipe cannot fill up and deadlock the child.
+fn timed_output(command: &mut Command) -> Option<Vec<u8>> {
+    use std::{io::Read, process::Stdio};
+
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    loop {
+        if let Ok(Some(_)) = child.try_wait() {
+            let mut out = Vec::new();
+            child.stdout.take()?.read_to_end(&mut out).ok()?;
+            return Some(out);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn sysctl_lines(keys: &[&str]) -> Vec<String> {
@@ -197,7 +250,9 @@ fn cpu_model() -> Option<String> {
             .ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
         let line = text.lines().find(|l| l.contains("ProcessorNameString"))?;
-        let model = line.split_whitespace().last()?.trim();
+        // the name is everything after `REG_SZ`, trimmed: its own words end in
+        // `2.70GHz`, which `split_whitespace().last()` would keep alone
+        let model = line.split_once("REG_SZ")?.1.trim();
         (!model.is_empty()).then(|| model.to_string())
     } else {
         None
@@ -206,8 +261,9 @@ fn cpu_model() -> Option<String> {
 
 /// The OS with its marketing name, again best effort per platform: `PRETTY_NAME`
 /// from `/etc/os-release`, `sw_vers` on macOS, and the build number from `cmd /c
-/// ver` on Windows — `10.0.22631` is "Windows 11 (build 22631)", `10.0.19045`
-/// "Windows 10 (build 19045)". Everything else falls back to a plain name.
+/// ver` on Windows — `10.0.22631` is "Windows (build 22631)". No 10/11 guess from
+/// the number: 22000-and-up-is-11 would call Windows Server 2022 (build 20348)
+/// "Windows 10". Everything else falls back to a plain name.
 fn os_pretty() -> String {
     if cfg!(target_os = "linux") {
         let release = fs::read_to_string("/etc/os-release").ok();
@@ -232,7 +288,7 @@ fn os_pretty() -> String {
         }
     } else if cfg!(target_os = "windows") {
         // `cmd /c ver` prints `Microsoft Windows [Version 10.0.22631.4460]`;
-        // the build number is the third dot-separated part — 22000 and up is 11
+        // the build number is the third dot-separated part, labelled on its own
         let build = Command::new("cmd")
             .args(["/c", "ver"])
             .output()
@@ -249,8 +305,7 @@ fn os_pretty() -> String {
                     .ok()
             });
         match build {
-            Some(b) if b >= 22000 => format!("Windows 11 (build {b})"),
-            Some(b) => format!("Windows 10 (build {b})"),
+            Some(b) => format!("Windows (build {b})"),
             None => "Windows".to_string(),
         }
     } else {
