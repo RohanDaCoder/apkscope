@@ -1,7 +1,7 @@
 //! `--format json`: the same measurements machine-readably — per column: name, exe,
 //! commit sha and dirty flag (built refs) or `--version` line (`--bin`), plus the
-//! machine line and the hardware it summarizes; per cell: median seconds, peak RSS
-//! bytes, digest, error.
+//! machine line and the hardware it summarizes; per cell: median seconds, noise seconds
+//! (the median's standard error), peak RSS bytes, digest, error.
 
 use serde_json::json;
 
@@ -54,6 +54,7 @@ pub(super) fn emit(bench: &Bench) -> Result<(), String> {
                             .iter()
                             .map(|c| json!({
                                 "median_s": c.median_s,
+                                "noise_s": c.noise_s,
                                 "peak_rss_bytes": c.peak_rss,
                                 "hash": c.hash,
                                 "error": c.err,

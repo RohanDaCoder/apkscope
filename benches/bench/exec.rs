@@ -115,7 +115,7 @@ mod child_usage {
             let mut m: MemoryCounters = unsafe { std::mem::zeroed() };
             m.cb = std::mem::size_of::<MemoryCounters>() as u32;
             let ok = unsafe { GetProcessMemoryInfo(self.0, &mut m, m.cb) };
-            (ok != 0).then(|| m.peak_working_set as u64)
+            (ok != 0).then_some(m.peak_working_set as u64)
         }
     }
 
