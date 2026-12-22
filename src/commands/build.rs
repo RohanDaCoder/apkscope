@@ -57,6 +57,17 @@ pub fn build(a: &BuildArgs) -> Result<(), String> {
     if a.ks.is_none() && (a.ks_pass.is_some() || a.ks_key_pass.is_some() || a.ks_alias.is_some()) {
         return Err("--ks-pass, --ks-key-pass and --ks-alias go with --ks".into());
     }
+    let ext = |p: &str| {
+        std::path::Path::new(p)
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+    };
+    let bundle = ext(input).is_some_and(|e| matches!(e.as_str(), "apks" | "xapk" | "apkm"));
+    if bundle && !ext(output).is_some_and(|e| matches!(e.as_str(), "apks" | "xapk" | "apkm")) {
+        return Err(format!(
+            "{input} is a bundle of APKs: name the output .xapk, .apkm or .apks so its splits are kept"
+        ));
+    }
     let key = match (key, cert) {
         _ if jar || !sign => None,
         _ if a.ks.is_some() => {
@@ -142,16 +153,37 @@ pub fn build(a: &BuildArgs) -> Result<(), String> {
             changed.join(", ")
         );
     }
-    let size = export::write_apk(&src, &edits, std::path::Path::new(output), key.as_ref())?;
+    let (size, apks, checks) = if bundle {
+        export::write_bundle(
+            input,
+            &src,
+            &edits,
+            std::path::Path::new(output),
+            key.as_ref(),
+        )?
+    } else {
+        let size = export::write_apk(&src, &edits, std::path::Path::new(output), key.as_ref())?;
+        let checks = if key.is_some() {
+            apksign::verify(output)?
+        } else {
+            Vec::new()
+        };
+        (size, 1, checks)
+    };
     crate::note!(
-        "wrote {output} ({size} bytes, {} edits) in {:.1}s",
+        "wrote {output} ({size} bytes, {}{} edits) in {:.1}s",
+        if bundle {
+            format!("{apks} APKs, ")
+        } else {
+            String::new()
+        },
         edits.len(),
         t.elapsed().as_secs_f64()
     );
+    for l in checks {
+        crate::note!("{l}");
+    }
     if let Some(k) = &key {
-        for l in apksign::verify(output)? {
-            crate::note!("{l}");
-        }
         if let Some(c) = apkscope_core::sign::parse_cert(&k.cert) {
             crate::note!("signer: {}  (SHA-256 {})", c.subject, c.sha256);
         }
@@ -185,11 +217,11 @@ fn foreign_tree(mut files: Tree, own: Option<&str>) -> (Tree, bool, Option<&'sta
         // yml does not carry (older apktool writes fewer) — or a `--res` build would
         // drop them: versionCode 1, any SDK, not the same app (#98)
         let mut out: Tree = files.into_iter().filter(|(k, _)| keep(k)).collect();
-        if let Some(manifest) = out.remove("AndroidManifest.xml")
-            && let Ok(text) = String::from_utf8(manifest)
+        if let Some(manifest) = out.get_mut("AndroidManifest.xml")
+            && let Ok(text) = std::str::from_utf8(manifest)
         {
-            let patched = yml_on_manifest(&text, &String::from_utf8_lossy(&yml), own);
-            out.insert("AndroidManifest.xml".into(), patched.into_bytes());
+            let patched = yml_on_manifest(text, &String::from_utf8_lossy(&yml), own);
+            *manifest = patched.into_bytes();
         }
         return (out, false, Some("apktool"));
     }
@@ -230,12 +262,8 @@ fn yml_versions(
         let Some((k, v)) = l.split_once(':') else {
             continue;
         };
-        let v = v.trim().trim_matches('\'').trim_matches('"');
-        let set = |slot: &mut Option<String>| {
-            if !v.is_empty() {
-                *slot = Some(v.to_string());
-            }
-        };
+        let v = yml_scalar(v);
+        let set = |slot: &mut Option<String>| *slot = v.clone();
         match (section, k.trim()) {
             ("versionInfo", "versionCode") => set(&mut out.0),
             ("versionInfo", "versionName") => set(&mut out.1),
@@ -245,6 +273,24 @@ fn yml_versions(
         }
     }
     out
+}
+
+/// A yml scalar as text for an XML attribute: its quotes off (`''` in a single-quoted one is
+/// a quote), escaped for the manifest it goes into. `None` for nothing and for a plain
+/// `null`, which is how apktool writes the version name of an app that has none.
+fn yml_scalar(v: &str) -> Option<String> {
+    let v = v.trim();
+    let inside = |q: char| v.strip_prefix(q).and_then(|v| v.strip_suffix(q));
+    let v = if let Some(v) = inside('\'') {
+        v.replace("''", "'")
+    } else if let Some(v) = inside('"') {
+        v.replace("\\\"", "\"").replace("\\\\", "\\")
+    } else if v == "null" || v == "~" {
+        return None;
+    } else {
+        v.to_string()
+    };
+    (!v.is_empty()).then(|| res::xml_escape(&v))
 }
 
 /// A decoded manifest's own version and SDK levels, for the keys an `apktool.yml` does
@@ -259,7 +305,11 @@ fn own_versions(
 ) {
     let tag = |name: &str| {
         text.split('<')
-            .find(|e| e.starts_with(name))
+            // the whole name: `<uses-sdk-library>` is another element
+            .find(|e| {
+                e.strip_prefix(name)
+                    .is_some_and(|r| r.starts_with(|c: char| c.is_whitespace() || "/>".contains(c)))
+            })
             .map(|e| &e[..e.find('>').unwrap_or(e.len())])
     };
     let a =
@@ -290,7 +340,11 @@ fn yml_on_manifest(manifest: &str, yml: &str, own: Option<&str>) -> String {
     if let Some(v) = name.filter(|_| !manifest.contains("android:versionName=")) {
         attrs.push_str(&format!(" android:versionName=\"{v}\""));
     }
-    let sdk = if manifest.contains("uses-sdk") {
+    let has_sdk = manifest.split("<uses-sdk").skip(1).any(|r| {
+        // not `<uses-sdk-library>`
+        r.starts_with(|c: char| c.is_whitespace() || "/>".contains(c))
+    });
+    let sdk = if has_sdk {
         None
     } else {
         let mut e = String::new();

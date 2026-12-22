@@ -1,4 +1,38 @@
 use super::*;
+use crate::cli::Cli;
+use clap::Parser;
+
+/// A bundle input builds to a bundle: an `.apk` output name would silently drop every split,
+/// which is what this fix is about, so build refuses it before doing any work.
+#[test]
+fn bundle_build_needs_a_bundle_output() {
+    let cli =
+        Cli::try_parse_from(["apkscope", "build", "app.xapk", "out.apk"]).expect("should parse");
+    let crate::cli::Cmd::Build(a) = cli.cmd.expect("a subcommand") else {
+        panic!("expected build");
+    };
+    let err = build(&a).unwrap_err();
+    assert!(err.contains("bundle"), "{err}");
+    assert!(err.contains(".xapk"), "{err}");
+}
+
+/// A bundle output with a bundle input builds; a plain `.apk` input stays a plain build.
+#[test]
+fn bundle_output_accepted_for_bundles_only() {
+    // --no-sign: the default debug key must not be created in the profile / %APPDATA%
+    // as a side effect of a test that only checks the argument handling
+    let cli = Cli::try_parse_from(["apkscope", "build", "app.xapk", "out.xapk", "--no-sign"])
+        .expect("should parse");
+    let crate::cli::Cmd::Build(a) = cli.cmd.expect("a subcommand") else {
+        panic!("expected build");
+    };
+    // app.xapk does not exist: the output-name check must pass and the file open must fail
+    let err = build(&a).unwrap_err();
+    assert!(
+        !err.contains("bundle") || err.contains("app.xapk: "),
+        "{err}"
+    );
+}
 
 /// An `apktool.yml` as apktool 2.7 writes it, `versionInfo` and `sdkInfo` included: the
 /// version and SDK levels apktool keeps out of the manifest it writes.
@@ -177,6 +211,31 @@ fn yml_puts_the_version_and_sdk_back_on_the_manifest() {
     assert_eq!(patched.matches("versionCode=").count(), 1, "{patched}");
     assert_eq!(patched.matches("uses-sdk").count(), 1, "{patched}");
     assert!(patched.contains("minSdkVersion=\"9\""), "{patched}");
+}
+
+#[test]
+fn yml_values_are_yaml_scalars_and_land_as_xml() {
+    // apktool writes a plain `null` for an app without a version name: not the text "null"
+    let (code, name, ..) = yml_versions("versionInfo:\n  versionCode: 7\n  versionName: null\n");
+    assert_eq!((code.as_deref(), name), (Some("7"), None));
+    // a quoted one is text, and what XML reserves is escaped
+    let name = |v: &str| yml_versions(&format!("versionInfo:\n  versionName: {v}\n")).1;
+    assert_eq!(name("'null'").as_deref(), Some("null"));
+    assert_eq!(name("'it''s'").as_deref(), Some("it's"));
+    assert_eq!(name("1.0 <a&b>").as_deref(), Some("1.0 &lt;a&amp;b&gt;"));
+    assert_eq!(name(r#""a \"b\"""#).as_deref(), Some("a &quot;b&quot;"));
+}
+
+#[test]
+fn uses_sdk_library_is_not_uses_sdk() {
+    let m = "<manifest package=\"a\">\n  <uses-sdk-library android:name=\"x\"/>\n</manifest>";
+    let patched = yml_on_manifest(m, YML, None);
+    assert!(
+        patched.contains("<uses-sdk android:minSdkVersion=\"14\""),
+        "{patched}"
+    );
+    let own = "<manifest package=\"a\"><uses-sdk-library android:minSdkVersion=\"1\"/><uses-sdk android:minSdkVersion=\"9\"/></manifest>";
+    assert_eq!(own_versions(own).2.as_deref(), Some("9"));
 }
 
 /// #98: a `--res` build from an apktool folder keeps the app's version and SDK levels —
