@@ -367,14 +367,19 @@ while rust_ASC matches substrings; use `--regex` for substrings.
 `cargo bench --no-default-features -- --compare main --compare HEAD --apk <apk>` builds apkscope
 at each ref (the working tree included, uncommitted changes and all), runs the case set — `info`,
 `classes`, `strings`, `decompile`/`smali` on one class, `build`, the whole APK — as cold
-processes, and prints the comparison table, the same shape as this page's, `time, peak RSS` per
-cell, the median of `--runs` runs. `--pr <N>` benches a pull request against its base, `--bin
-<path>` measures given binaries as-is, `--class` names the class the one-class rows use,
-`--hash` also fails (exit 3) when two builds' outputs differ, and `--format json` / `svg` print
-or draw the same numbers. The harness is the `benches/` target and needs only the Rust
-toolchain; the checks it does not cover — cross-tool per-query (`asc.ps1`), per-call MCP
-(`mcp.py`), decompiler quality (`regress.py`), the javac check (`compilecheck.py`) — stay in
-`bench/`.
+processes, and prints the comparison table, the same shape as this page's, `time ± noise, peak
+RSS` per cell — the median of `--runs` interleaved runs (run 1 of every column, then run 2, so
+thermal or background drift lands on both sides) with the runs' spread scaled to a standard
+error of the median as the `±`, a figure that neither grows with the run count nor is set by
+one outlier alone — and a Δ column judging every other column against the first: `within
+noise` while the medians' gap is within about twice the two `±` added, else `faster`/`slower`,
+so a difference that is only noise does not pass for a real one (#91). `--pr <N>` benches a pull
+request against its base, `--bin <path>` measures given binaries as-is, `--class` names the
+class the one-class rows use, `--hash` also fails (exit 3) when two builds' outputs differ,
+`--selftest` asserts the noise math with no APK, and `--format json` / `svg` print or draw the
+same numbers. The harness is the `benches/` target and needs only the Rust toolchain; the checks
+it does not cover — cross-tool per-query (`asc.ps1`), per-call MCP (`mcp.py`), decompiler
+quality (`regress.py`), the javac check (`compilecheck.py`) — stay in `bench/`.
 
 ## How it's measured
 
