@@ -157,17 +157,19 @@ fn rebuilt_manifest(dir: &std::path::Path, yml: &str) -> String {
         output: out.clone(),
         put: vec![],
         delete: vec![],
-        no_sign: true,
         res: Some(res),
         string: vec![],
         smali: vec![],
         manifest: None,
-        key: None,
-        cert: None,
-        ks: None,
-        ks_pass: None,
-        ks_key_pass: None,
-        ks_alias: None,
+        sign: crate::cli::SignArgs {
+            key: None,
+            cert: None,
+            ks: None,
+            ks_pass: None,
+            ks_key_pass: None,
+            ks_alias: None,
+            no_sign: true,
+        },
     })
     .unwrap();
     let data = crate::quick::read_entry(&out, "AndroidManifest.xml")

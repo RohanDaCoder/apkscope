@@ -21,6 +21,49 @@ fn password(spec: &str) -> Result<String, String> {
     }
 }
 
+/// The key `build` and `patch` sign with: one from a keystore, a .pk8 key with its
+/// certificate, or apkscope's own key when neither is given. `None` for `--no-sign`; a .jar
+/// is never signed, Android does not verify one.
+pub(super) fn sign_key(
+    jar: bool,
+    sign: bool,
+    a: &crate::cli::SignArgs,
+) -> Result<Option<apksign::Key>, String> {
+    let (key, cert, ks) = (a.key.as_deref(), a.cert.as_deref(), a.ks.as_deref());
+    if (jar || !sign) && (key.is_some() || cert.is_some() || ks.is_some()) {
+        return Err("--key/--cert/--ks sign an APK: not a .jar, and not with --no-sign".into());
+    }
+    if ks.is_some() && (key.is_some() || cert.is_some()) {
+        return Err("use either --ks or --key/--cert".into());
+    }
+    if ks.is_none() && (a.ks_pass.is_some() || a.ks_key_pass.is_some() || a.ks_alias.is_some()) {
+        return Err("--ks-pass, --ks-key-pass and --ks-alias go with --ks".into());
+    }
+    Ok(match (key, cert) {
+        _ if jar || !sign => None,
+        _ if ks.is_some() => Some(apksign::load_keystore(
+            std::path::Path::new(ks.unwrap_or_default()),
+            &password(a.ks_pass.as_deref().ok_or("--ks needs --ks-pass")?)?,
+            a.ks_key_pass
+                .as_deref()
+                .map(password)
+                .transpose()?
+                .as_deref(),
+            a.ks_alias.as_deref(),
+        )?),
+        (Some(k), Some(c)) => Some(apksign::load(
+            std::path::Path::new(k),
+            std::path::Path::new(c),
+        )?),
+        (None, None) => {
+            let (k, dir) = apksign::default_key()?;
+            crate::note!("signing with apkscope's key in {}", dir.display());
+            Some(k)
+        }
+        _ => return Err("--key and --cert go together".into()),
+    })
+}
+
 /// `--no-sign` leaves the APK unsigned; a JAR never is signed, Android does not verify one.
 pub fn build(a: &BuildArgs) -> Result<(), String> {
     let input = a.input.as_str();
@@ -36,7 +79,7 @@ pub fn build(a: &BuildArgs) -> Result<(), String> {
     for name in &a.delete {
         edits.insert(name.clone(), None);
     }
-    let sign = !a.no_sign;
+    let sign = !a.sign.no_sign;
     let mut strings = std::collections::BTreeMap::new();
     for v in &a.string {
         let (k, text) = v.split_once('=').ok_or("--string needs name=value")?;
@@ -45,53 +88,9 @@ pub fn build(a: &BuildArgs) -> Result<(), String> {
     }
     let res_dir = a.res.clone();
     let manifest = a.manifest.clone();
-    let key = a.key.clone();
-    let cert = a.cert.clone();
     let jar = input.to_lowercase().ends_with(".jar");
-    if (jar || !sign) && (key.is_some() || cert.is_some() || a.ks.is_some()) {
-        return Err("--key/--cert/--ks sign an APK: not a .jar, and not with --no-sign".into());
-    }
-    if a.ks.is_some() && (key.is_some() || cert.is_some()) {
-        return Err("use either --ks or --key/--cert".into());
-    }
-    if a.ks.is_none() && (a.ks_pass.is_some() || a.ks_key_pass.is_some() || a.ks_alias.is_some()) {
-        return Err("--ks-pass, --ks-key-pass and --ks-alias go with --ks".into());
-    }
-    let ext = |p: &str| {
-        std::path::Path::new(p)
-            .extension()
-            .map(|e| e.to_string_lossy().to_lowercase())
-    };
-    let bundle = ext(input).is_some_and(|e| matches!(e.as_str(), "apks" | "xapk" | "apkm"));
-    if bundle && !ext(output).is_some_and(|e| matches!(e.as_str(), "apks" | "xapk" | "apkm")) {
-        return Err(format!(
-            "{input} is a bundle of APKs: name the output .xapk, .apkm or .apks so its splits are kept"
-        ));
-    }
-    let key = match (key, cert) {
-        _ if jar || !sign => None,
-        _ if a.ks.is_some() => {
-            let ks = a.ks.as_deref().unwrap_or_default();
-            let store = password(a.ks_pass.as_deref().ok_or("--ks needs --ks-pass")?)?;
-            let key_pass = a.ks_key_pass.as_deref().map(password).transpose()?;
-            Some(apksign::load_keystore(
-                std::path::Path::new(ks),
-                &store,
-                key_pass.as_deref(),
-                a.ks_alias.as_deref(),
-            )?)
-        }
-        (Some(k), Some(c)) => Some(apksign::load(
-            std::path::Path::new(&k),
-            std::path::Path::new(&c),
-        )?),
-        (None, None) => {
-            let (k, dir) = apksign::default_key()?;
-            crate::note!("signing with apkscope's key in {}", dir.display());
-            Some(k)
-        }
-        _ => return Err("--key and --cert go together".into()),
-    };
+    let bundle = bundle_output(input, output)?;
+    let key = sign_key(jar, sign, &a.sign)?;
     let t = std::time::Instant::now();
     let src = session::prepare(input)?;
     if res_dir.is_some() && (manifest.is_some() || !strings.is_empty()) {
@@ -153,23 +152,7 @@ pub fn build(a: &BuildArgs) -> Result<(), String> {
             changed.join(", ")
         );
     }
-    let (size, apks, checks) = if bundle {
-        export::write_bundle(
-            input,
-            &src,
-            &edits,
-            std::path::Path::new(output),
-            key.as_ref(),
-        )?
-    } else {
-        let size = export::write_apk(&src, &edits, std::path::Path::new(output), key.as_ref())?;
-        let checks = if key.is_some() {
-            apksign::verify(output)?
-        } else {
-            Vec::new()
-        };
-        (size, 1, checks)
-    };
+    let (size, apks, checks) = write(input, &src, &edits, output, key.as_ref(), bundle)?;
     crate::note!(
         "wrote {output} ({size} bytes, {}{} edits) in {:.1}s",
         if bundle {
@@ -196,6 +179,45 @@ pub fn build(a: &BuildArgs) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Whether `input` is a bundle of APKs, which is written back as one: an `.apk` output would
+/// silently drop every split, so that name is refused. Shared by `build` and `patch`.
+pub(super) fn bundle_output(input: &str, output: &str) -> Result<bool, String> {
+    let is = |p: &str| {
+        std::path::Path::new(p)
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .is_some_and(|e| matches!(e.as_str(), "apks" | "xapk" | "apkm"))
+    };
+    if is(input) && !is(output) {
+        return Err(format!(
+            "{input} is a bundle of APKs: name the output .xapk, .apkm or .apks so its splits are kept"
+        ));
+    }
+    Ok(is(input))
+}
+
+/// Write the edited APK, or the whole bundle around it (`src` is its base split). Returns the
+/// size, the number of APKs written and the signature check's lines.
+pub(super) fn write(
+    input: &str,
+    src: &str,
+    edits: &rebuild::Edits,
+    output: &str,
+    key: Option<&apksign::Key>,
+    bundle: bool,
+) -> Result<(u64, usize, Vec<String>), String> {
+    let out = std::path::Path::new(output);
+    if bundle {
+        return export::write_bundle(input, src, edits, out, key);
+    }
+    let size = export::write_apk(src, edits, out, key)?;
+    let checks = match key {
+        Some(_) => apksign::verify(output)?,
+        None => Vec::new(),
+    };
+    Ok((size, 1, checks))
 }
 
 type Tree = std::collections::BTreeMap<String, Vec<u8>>;
