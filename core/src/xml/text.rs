@@ -89,7 +89,8 @@ fn escape_attr(s: &str) -> String {
 }
 
 /// What aapt2 reads an attribute's string as: `\n` and `\t` are the characters, `\uXXXX`
-/// is its number, and a backslash before any other character only escapes the backslash.
+/// is its number, and a backslash before any other character only escapes the backslash
+/// (checked against aapt2 9.6).
 fn unescape_attr(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -102,12 +103,15 @@ fn unescape_attr(s: &str) -> String {
             Some('n') => out.push('\n'),
             Some('t') => out.push('\t'),
             Some('u') => {
-                let hex: String = chars.by_ref().take(4).collect();
-                if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                // exactly four hex digits; anything else stays the letters it was
+                let hex: String = chars.clone().take(4).collect();
+                let four = hex.len() == 4 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+                let c = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32);
+                if let Some(c) = c.filter(|_| four) {
                     out.push(c);
+                    chars.nth(3);
                 } else {
                     out.push('u');
-                    out.push_str(&hex);
                 }
             }
             Some(c) => out.push(c),

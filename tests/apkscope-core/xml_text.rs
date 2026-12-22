@@ -17,6 +17,10 @@ fn attribute_escapes_as_aapt2_writes_and_reads_them() {
     );
     // a number that is no character stays the letters it was
     assert_eq!(unescape_attr("\\uZZ.."), "uZZ..");
+    // as do fewer than four digits, and a sign
+    assert_eq!(unescape_attr("\\u00"), "u00");
+    assert_eq!(unescape_attr("\\u+041"), "u+041");
+    assert_eq!(unescape_attr("\\u4\\n"), "u4\n");
     // and a trailing backslash, which escapes nothing, is a backslash
     assert_eq!(unescape_attr("x\\"), "x\\");
 }
