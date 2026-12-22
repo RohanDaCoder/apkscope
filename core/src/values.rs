@@ -4,7 +4,7 @@
 //! style spans.
 
 use crate::markup::{Element, Node, parse_xml};
-use crate::res::{self, Names};
+use crate::res::{self, Names, framework_constant, framework_constant_value};
 use crate::table::{EntryValue, Package, Span, StringPool, Table, Value};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -274,17 +274,31 @@ pub(crate) fn typed(
         }
         if let Some(hex) = t.strip_prefix('#')
             && hex.bytes().all(|b| b.is_ascii_hexdigit())
-            && let Ok(n) = u32::from_str_radix(hex, 16)
         {
-            let ty = match hex.len() {
-                8 => Value::INT_COLOR_ARGB8,
-                6 => Value::INT_COLOR_RGB8,
-                4 => Value::INT_COLOR_ARGB4,
-                3 => Value::INT_COLOR_RGB4,
-                _ => 0,
+            // aapt2 expands what it stores, whatever the form was: `#4000` is stored
+            // 0x44000000 and `#440000` 0xff440000, so the color is the same digits either way
+            let byte = |i: usize| u32::from_str_radix(&hex[i..i + 1], 16).unwrap_or(0) * 0x11;
+            let (ty, data) = match hex.len() {
+                8 => (
+                    Value::INT_COLOR_ARGB8,
+                    u32::from_str_radix(hex, 16).unwrap_or(0),
+                ),
+                6 => (
+                    Value::INT_COLOR_RGB8,
+                    0xff000000 | u32::from_str_radix(hex, 16).unwrap_or(0),
+                ),
+                4 => (
+                    Value::INT_COLOR_ARGB4,
+                    (byte(0) << 24) | (byte(1) << 16) | (byte(2) << 8) | byte(3),
+                ),
+                3 => (
+                    Value::INT_COLOR_RGB4,
+                    0xff000000 | (byte(0) << 16) | (byte(1) << 8) | byte(2),
+                ),
+                _ => (0, 0),
             };
             if ty != 0 {
-                return v(ty, n);
+                return v(ty, data);
             }
         }
         if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X"))
@@ -344,7 +358,7 @@ struct Resource<'a> {
 fn resource(e: &Element) -> Result<Option<Resource<'_>>> {
     let ty = match e.name.as_str() {
         "string" | "bool" | "integer" | "color" | "dimen" | "fraction" | "style" | "attr"
-        | "plurals" => e.name.clone(),
+        | "plurals" | "id" => e.name.clone(),
         "string-array" | "integer-array" | "array" => "array".into(),
         "drawable" => "drawable".into(),
         "item" => e
@@ -481,10 +495,25 @@ fn value(
                     None if attr.contains('/') => index.resolve(attr, "attr")?,
                     None => index.resolve(&format!("attr/{attr}"), "attr")?,
                 };
-                map.push((
-                    key,
-                    simple(&item.text(), "", orig_map.get(&key).copied(), pool, item)?,
-                ));
+                // a framework attribute the framework resolves by name: `adjustResize`;
+                // what the original already says stays as it was: its type holds bits the
+                // text does not
+                let v = match attr.strip_prefix("android:") {
+                    Some(a) => match framework_constant_value(a, item.text().trim()) {
+                        Some(parsed) => match orig_map.get(&key).copied() {
+                            Some(o)
+                                if framework_constant(a, o)
+                                    .is_some_and(|n| n == item.text().trim()) =>
+                            {
+                                o
+                            }
+                            _ => parsed,
+                        },
+                        None => simple(&item.text(), "", orig_map.get(&key).copied(), pool, item)?,
+                    },
+                    None => simple(&item.text(), "", orig_map.get(&key).copied(), pool, item)?,
+                };
+                map.push((key, v));
             }
             complex(parent, map)
         }

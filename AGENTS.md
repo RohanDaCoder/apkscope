@@ -35,6 +35,7 @@ cargo bench --no-default-features -- --pr <N> --apk <apk>
   `highlight`, `tree`, `theme`, `live_ui` (Frida)
 - `src/session/`: the opened APK and its reference index; `src/search/`: the search scopes
 - `src/input.rs`: an APK read in place (a bundle's stored base split needs no copy)
+- `src/patch/`: the XML patch bundle format `apkscope patch` applies (docs/patch-bundles.md)
 - `src/quick.rs`: stateless queries (no index, no cache)
 - `src/java.rs`, `src/ir.rs`, `src/opt.rs`, `src/cfg.rs`: the decompiler
 - `src/re.rs`: xrefs, call graphs, Frida scripts, scan
@@ -51,11 +52,14 @@ cargo bench --no-default-features -- --pr <N> --apk <apk>
 - `tests/`: unit tests, wired in with `#[cfg(test)] #[path = "..."] mod tests;` (see `tests/README.md`)
 - `benches/`: the `cargo bench` target: builds `--compare` refs into worktrees, fetches
   `--pr` merge refs, takes `--bin` binaries as given, races `--tool` columns, prints
-  the PR table; `--hash` diffs output across columns (`BENCHMARKS.md` documents it).
+  the PR table — cells as `time ± noise` with a Δ column judging each other column
+  against the first (`within noise` while the runs' spans overlap, else `faster`/
+  `slower`); `--hash` diffs output across columns (`BENCHMARKS.md` documents it).
   One file per stage under `benches/bench/`, `main.rs` the pipeline: `cli` (flags), `case`
   (the case set — add a row there), `column` (refs/PRs/bins/tools → runnable binaries),
-  `exec` (one timed subprocess), `measure` (cases × columns × runs), `digest` (`--hash`),
-  `report/` (markdown, json, svg), `util`
+  `exec` (one timed subprocess), `measure` (cases × columns × runs → medians ± noise),
+  `digest` (`--hash`), `report/` (markdown, json, svg), `selftest` (`--selftest`: the
+  noise math asserted — the bench target has no `cargo test`), `util`
 - `bench/`: the measurements the bench target does not make: `asc.ps1` (per-query
   apkscope vs rust_ASC across the app set), `mcp.py` (per-call MCP latency),
   `regress.py` + `baseline.json` (decompiler quality counters), `compilecheck.py`

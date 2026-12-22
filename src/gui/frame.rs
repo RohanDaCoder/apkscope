@@ -6,6 +6,14 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
         self.style(ctx);
+        // a rebuilt font atlas moves every glyph: lay the documents out again
+        let atlas = ctx.fonts(|f| Arc::as_ptr(&f.texture_atlas()) as usize);
+        if atlas != self.font_atlas {
+            self.font_atlas = atlas;
+            for d in &mut self.docs {
+                d.job = None;
+            }
+        }
         if let (Some(st), false) = (self.st, self.titled) {
             let name = std::path::Path::new(&st.path)
                 .file_name()
@@ -141,6 +149,10 @@ impl eframe::App for App {
                         if ui.button("Install on device").on_hover_text("adb install with the splits and ABI the device needs (arm64-only apps on x86_64 emulators get --abi arm64-v8a); shows the ABI the package manager chose").clicked() {
                             ui.close_menu();
                             self.cli_report("Install", vec!["install".into(), path.clone()]);
+                        }
+                        if ui.button("Apply a patch bundle…").on_hover_text("Pick an XML patch bundle for this APK, choose its patches and write a patched, signed APK (the format: docs/patch-bundles.md)").clicked() {
+                            ui.close_menu();
+                            self.open_patch_dlg();
                         }
                         ui.separator();
                         if ui.button("Unity IL2CPP").on_hover_text("Unity games: C# methods with their native addresses").clicked() {
@@ -550,7 +562,8 @@ impl eframe::App for App {
             } else if let Some(text) = doc.text.clone() {
             let key = (pal.bg, (size * 10.0) as u32, doc.mark, doc.sel.clone());
             if doc.job.as_ref().is_none_or(|j| j.0 != key) {
-                doc.job = Some((key, highlight(&text, &pal, size, doc.mark, doc.sel.as_deref())));
+                let job = highlight(&text, &pal, size, doc.mark, doc.sel.as_deref());
+                doc.job = Some((key, ui.fonts(|f| f.layout_job(job))));
             }
             let job = doc.job.as_ref().unwrap().1.clone();
             let mut area = egui::ScrollArea::both().id_salt(doc.open.name()).auto_shrink(false);

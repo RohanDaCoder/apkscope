@@ -160,6 +160,173 @@ impl App {
                 self.adding = None;
             }
         }
+        self.patch_window(ctx);
+        self.build_window(ctx);
+    }
+
+    /// Tools menu → "Apply a patch bundle…": pick the XML, read it, open the window. A
+    /// bundle that does not parse is a toast, not a window of nothing.
+    pub(super) fn open_patch_dlg(&mut self) {
+        let Some(f) = rfd::FileDialog::new()
+            .add_filter("Patch bundle (XML)", &["xml"])
+            .pick_file()
+        else {
+            return;
+        };
+        match std::fs::read_to_string(&f)
+            .map_err(|e| e.to_string())
+            .and_then(|t| crate::patch::parse(&t))
+        {
+            Ok(bundle) => {
+                // the default output sits next to the input APK, not the viewer's
+                // working directory, so Apply writes where the user is looking
+                let apk = std::path::Path::new(&self.path);
+                let stem = apk
+                    .file_stem()
+                    .map_or("app".into(), |s| s.to_string_lossy().into_owned());
+                // a split bundle is written back as one, under its own extension
+                let ext = apk
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_lowercase())
+                    .filter(|e| matches!(e.as_str(), "xapk" | "apks" | "apkm"))
+                    .unwrap_or_else(|| "apk".into());
+                let out = apk
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .map_or_else(
+                        || format!("{stem}-patched.{ext}"),
+                        |d| {
+                            d.join(format!("{stem}-patched.{ext}"))
+                                .display()
+                                .to_string()
+                        },
+                    );
+                self.patch_dlg = Some(PatchDlg {
+                    picked: vec![true; bundle.patches.len()],
+                    out,
+                    path: f.display().to_string(),
+                    bundle,
+                });
+            }
+            Err(e) => self.toast(format!("{}: {e}", f.display())),
+        }
+    }
+
+    /// "Apply a patch bundle" window.
+    fn patch_window(&mut self, ctx: &egui::Context) {
+        let p = self.set.theme.palette();
+        let Some(dlg) = &mut self.patch_dlg else {
+            return;
+        };
+        let (mut open, mut go) = (true, false);
+        egui::Window::new("Apply a patch bundle")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                // the header the CLI's --list prints: name, author, version, description
+                let meta = [
+                    dlg.bundle.name.clone(),
+                    dlg.bundle.author.clone(),
+                    dlg.bundle.version.as_ref().map(|v| format!("version {v}")),
+                    dlg.bundle.description.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(", ");
+                if !meta.is_empty() {
+                    ui.label(RichText::new(meta).strong());
+                }
+                if let Some(t) = &dlg.bundle.target {
+                    let mut line = format!("target: package {}", t.package);
+                    if let Some(v) = &t.version_name {
+                        line.push_str(&format!(", versionName {v}"));
+                    }
+                    for (v, cmp) in [(t.min_version_code, ">="), (t.max_version_code, "<=")] {
+                        if let Some(v) = v {
+                            line.push_str(&format!(", versionCode {cmp} {v}"));
+                        }
+                    }
+                    ui.label(RichText::new(line).small().color(p.dim));
+                }
+                ui.separator();
+                if dlg.bundle.patches.is_empty() {
+                    ui.label("The bundle holds no patch.");
+                }
+                for (patch, on) in dlg.bundle.patches.iter().zip(&mut dlg.picked) {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(
+                            on,
+                            RichText::new(format!("{} ({} op(s))", patch.name, patch.ops.len()))
+                                .strong(),
+                        );
+                        if let Some(d) = &patch.description {
+                            ui.label(RichText::new(d).small().color(p.dim));
+                        }
+                    });
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Output");
+                    edit(ui, &mut dlg.out, "out.apk", 300.0);
+                    if ui.button("Choose…").clicked()
+                        && let Some(f) = rfd::FileDialog::new()
+                            .set_file_name(dlg.out.clone())
+                            .add_filter("APK, split bundle", &["apk", "xapk", "apks", "apkm"])
+                            .save_file()
+                    {
+                        dlg.out = f.display().to_string();
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Checked against this APK's manifest first; a patch that does not land \
+                         is an error, and nothing is written.",
+                    )
+                    .small()
+                    .color(p.dim),
+                );
+                let warn = Color32::from_rgb(230, 160, 60);
+                ui.colored_label(
+                    warn,
+                    "Signed with apkscope's key, so it won't install as an update over the \
+                     original app: uninstall that first.",
+                );
+                ui.add_space(6.0);
+                go = ui
+                    .add_enabled(
+                        !dlg.out.trim().is_empty() && dlg.picked.iter().any(|on| *on),
+                        egui::Button::new(RichText::new("Apply").strong())
+                            .fill(p.accent.gamma_multiply(0.55)),
+                    )
+                    .clicked();
+            });
+        if go {
+            let dlg = self.patch_dlg.take().unwrap();
+            // the same command the CLI runs, so Apply prints the same report
+            let mut args: Vec<std::ffi::OsString> = vec![
+                "patch".into(),
+                dlg.path.into(),
+                self.path.clone().into(),
+                dlg.out.trim().into(),
+            ];
+            for (patch, on) in dlg.bundle.patches.iter().zip(&dlg.picked) {
+                if !on {
+                    // one argument: a patch named `-y` is a name, not a flag
+                    args.push(format!("--skip={}", patch.name).into());
+                }
+            }
+            self.cli_report("Patch", args);
+        } else if !open {
+            self.patch_dlg = None;
+        }
+    }
+
+    /// "Build & sign" window.
+    fn build_window(&mut self, ctx: &egui::Context) {
+        let p = self.set.theme.palette();
         let Some(dlg) = &mut self.build else { return };
         let Some(st) = self.st else { return };
         let (mut open, mut go) = (true, false);
@@ -205,13 +372,56 @@ impl App {
             let stem = std::path::Path::new(&st.path)
                 .file_stem()
                 .map_or("app".into(), |s| s.to_string_lossy().into_owned());
+            // a bundle source builds to a bundle: the file dialog offers .xapk, and the whole
+            // bundle (every split) is written instead of the base split alone
+            let bundle = {
+                let ext = std::path::Path::new(&st.path)
+                    .extension()
+                    .map_or(String::new(), |e| e.to_string_lossy().to_lowercase());
+                matches!(ext.as_str(), "apks" | "xapk" | "apkm")
+            };
+            let out_name = if bundle {
+                format!("{stem}-apkscope.xapk")
+            } else {
+                format!("{stem}-apkscope.apk")
+            };
             if let Some(out) = rfd::FileDialog::new()
-                .set_file_name(format!("{stem}-apkscope.apk"))
-                .add_filter("APK", &["apk"])
+                .set_file_name(out_name)
+                // the filter offers what the source can build: a bundle saves as one,
+                // a plain APK as an APK — not every extension apkscope can open
+                .add_filter(
+                    if bundle { "Split bundle" } else { "APK" },
+                    if bundle {
+                        &["xapk", "apks", "apkm"][..]
+                    } else {
+                        &["apk"][..]
+                    },
+                )
                 .save_file()
             {
+                let out_is_bundle = {
+                    let ext = out
+                        .extension()
+                        .map_or(String::new(), |e| e.to_string_lossy().to_lowercase());
+                    matches!(ext.as_str(), "apks" | "xapk" | "apkm")
+                };
+                if bundle && !out_is_bundle {
+                    self.toast(format!(
+                        "{} is a bundle of APKs: name the output .xapk, .apks or .apkm so its splits are kept",
+                        st.path
+                    ));
+                    return;
+                }
+                if !bundle && out_is_bundle {
+                    self.toast(format!(
+                        "{} is a plain APK: name the output .apk, not a bundle extension",
+                        st.path
+                    ));
+                    return;
+                }
                 let own = dlg.own_key.then(|| (dlg.key.clone(), dlg.cert.clone()));
                 let (tx, mut edits, file) = (self.tx.clone(), self.edits.clone(), st.file());
+                let src = st.path.clone();
                 let mut smali_srcs = self.smali_edits.clone();
                 let (res_dir, smali_dir) = (self.res_dir.clone(), self.smali_dir.clone());
                 spawn(&self.tx, "save", move || {
@@ -234,14 +444,20 @@ impl App {
                         if !smali_srcs.is_empty() {
                             smali::inject(&file, &smali_srcs, &mut edits)?;
                         }
-                        let size = crate::export::write_apk(&file, &edits, &out, Some(&key))?;
-                        let check = apksign::verify(&out.display().to_string())?;
-                        Ok(format!(
-                            "Built {} ({}). {}",
-                            out.display(),
-                            mb(size),
-                            check.join(", ")
-                        ))
+                        // by the source, like `build`: a plain APK never takes the bundle
+                        // path, whatever the output is named
+                        let (size, check) = if bundle {
+                            let (size, _apks, lines) =
+                                crate::export::write_bundle(&src, &file, &edits, &out, Some(&key))?;
+                            (size, lines.join("; "))
+                        } else {
+                            let size = crate::export::write_apk(&file, &edits, &out, Some(&key))?;
+                            (
+                                size,
+                                apksign::verify(&out.display().to_string())?.join(", "),
+                            )
+                        };
+                        Ok(format!("Built {} ({}). {}", out.display(), mb(size), check))
                     })();
                     let _ = tx.send(Msg::Saved(r));
                 });

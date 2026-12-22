@@ -35,6 +35,7 @@ mod live;
 mod lookup;
 mod mcp;
 mod opt;
+mod patch;
 mod proguard;
 mod quick;
 mod re;
@@ -75,8 +76,8 @@ mod gui {
              for servers, containers and musl distros: a fully static binary cannot load\n\
              the desktop's X11/Wayland/GL libraries at runtime, so it cannot open a\n\
              window. The viewer ships in the Windows exe, the glibc Linux binaries\n\
-             (apkscope_linux_x86_64/aarch64) and the .deb/AppImage packages; on macOS,\n\
-             build from source with `cargo build --release`.\n\
+             (apkscope_linux_x86_64/aarch64), the .deb/AppImage packages and the macOS\n\
+             binaries (apkscope_macos_aarch64/x86_64).\n\
              Every other command works - see `apkscope --help` for the list."
         );
     }

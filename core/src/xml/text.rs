@@ -54,15 +54,75 @@ impl Document {
     }
 
     /// An attribute's value as text: the string it was written as, a framework constant
-    /// (`match_parent`, `center`), or its typed value.
+    /// (`match_parent`, `center`, `singleTask`), or its typed value. Only the `android:`
+    /// namespace names framework constants; an app attribute of the same local name has
+    /// a value of its own. A string an attribute holds is escaped the way aapt2 writes it:
+    /// `\`, newlines and tabs it would read as escapes.
     pub(crate) fn attribute_value(&self, a: &Attribute, name: &str, names: &Names) -> String {
         if a.raw != NONE {
-            return self.string(a.raw).to_owned();
+            return escape_attr(self.string(a.raw));
         }
         let local = name.rsplit(':').next().unwrap_or(name);
-        framework_constant(local, a.value)
-            .unwrap_or_else(|| format_value(a.value, &self.strings.strings, names))
+        let android = a.ns == NONE || self.string(a.ns) == ANDROID_NS;
+        if android && let Some(named) = framework_constant(local, a.value) {
+            return named;
+        }
+        let value = format_value(a.value, &self.strings.strings, names);
+        if a.value.ty == Value::STRING {
+            escape_attr(&value)
+        } else {
+            value
+        }
     }
+}
+
+/// A string an attribute holds, as aapt2 writes it: every escape it reads is in the text,
+/// so a `\` is doubled, and a newline or a tab - which XML collapses to a space in an
+/// attribute - is the escape that stands for them.
+fn escape_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// What aapt2 reads an attribute's string as: `\n` and `\t` are the characters, `\uXXXX`
+/// is its number, and a backslash before any other character only escapes the backslash
+/// (checked against aapt2 9.6).
+fn unescape_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                // exactly four hex digits; anything else stays the letters it was
+                let hex: String = chars.clone().take(4).collect();
+                let four = hex.len() == 4 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+                let c = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32);
+                if let Some(c) = c.filter(|_| four) {
+                    out.push(c);
+                    chars.nth(3);
+                } else {
+                    out.push('u');
+                }
+            }
+            Some(c) => out.push(c),
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// The document as text.
@@ -293,12 +353,26 @@ impl Builder<'_> {
     }
 
     /// A value for attribute `name` as text: a framework constant, or a typed value; a string
-    /// is kept as written too.
-    fn value(&mut self, name: &str, text: &str, string: bool) -> Result<(u32, Value)> {
+    /// is kept as written too. `android` says the attribute is in the framework's namespace,
+    /// the only one whose names stand for numbers.
+    fn value(
+        &mut self,
+        name: &str,
+        android: bool,
+        text: &str,
+        string: bool,
+    ) -> Result<(u32, Value)> {
         let local = name.rsplit(':').next().unwrap_or(name);
-        if !string && let Some(v) = framework_constant_value(local, text) {
+        if !string
+            && android
+            && let Some(v) = framework_constant_value(local, text)
+        {
             return Ok((NONE, v));
         }
+        // aapt2 reads a `\` in an attribute as the start of an escape; the string it stores
+        // is what the escapes say, so read them out before interning the text
+        let unescaped = unescape_attr(text);
+        let text: &str = &unescaped;
         let mut raw = NONE;
         let v = if string {
             let i = self.string(text);
@@ -391,7 +465,8 @@ impl Builder<'_> {
                         attrs.push((a.clone(), self.doc.ids.get(a.name as usize).copied()));
                     } else {
                         changed = true;
-                        let (raw, value) = self.value(k, v, a.raw != NONE)?;
+                        let android = a.ns == NONE || self.doc.string(a.ns) == ANDROID_NS;
+                        let (raw, value) = self.value(k, android, v, a.raw != NONE)?;
                         attrs.push((
                             Attribute {
                                 raw,
@@ -437,8 +512,9 @@ impl Builder<'_> {
                         Some(id) => self.named(local, id),
                         None => self.string(local),
                     };
-                    let ns = uri.map_or(NONE, |u| self.string(&u));
-                    let (raw, value) = self.value(k, v, false)?;
+                    let ns = uri.as_ref().map_or(NONE, |u| self.string(u));
+                    let (raw, value) =
+                        self.value(k, uri.as_deref() == Some(ANDROID_NS), v, false)?;
                     attrs.push((
                         Attribute {
                             ns,
@@ -634,3 +710,7 @@ pub fn apply(doc: &Document, text: &str, names: &Names) -> Result<Document> {
     b.element(original.as_ref(), &root, &[])?;
     Ok(b.finish())
 }
+
+#[cfg(test)]
+#[path = "../../../tests/apkscope-core/xml_text.rs"]
+mod tests;

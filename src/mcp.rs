@@ -124,7 +124,7 @@ fn tools() -> Value {
          "inputSchema": {"type": "object", "required": ["apk_path"], "properties": page(json!({"apk_path": apk, "class": {"type": "string"}}))}},
         {"name": "decode_resources", "description": "Write the manifest and res/ as editable files to a folder. Edit them, then pass the folder to build_apk's res_dir.",
          "inputSchema": {"type": "object", "required": ["apk_path", "out_dir"], "properties": {"apk_path": apk, "out_dir": {"type": "string"}}}},
-        {"name": "build_apk", "description": "Patch, rebuild, zipalign and sign in one step (no smali.jar, apktool, zipalign or apksigner needed). Assembles edited smali files (from get_smali) into the right classesN.dex, applies an edited manifest, a decoded resources folder (decode_resources, apktool or APKEditor) or single string values, replaces / adds / deletes files, then zipaligns and signs (v2+v3, plus v1 when minSdkVersion < 24; apkscope's debug key unless a keystore or key/cert is given). With no edits it just re-signs and re-aligns the APK. Then install_apk.",
+        {"name": "build_apk", "description": "Patch, rebuild, zipalign and sign in one step (no smali.jar, apktool, zipalign or apksigner needed). Assembles edited smali files (from get_smali) into the right classesN.dex, applies an edited manifest, a decoded resources folder (decode_resources, apktool or APKEditor) or single string values, replaces / adds / deletes files, then zipaligns and signs (v2+v3, plus v1 when minSdkVersion < 24; apkscope's debug key unless a keystore or key/cert is given). With no edits it just re-signs and re-aligns the APK. A .xapk/.apks/.apkm bundle is built whole when out_path ends in .xapk/.apks/.apkm: the base split with the edits, every other split re-signed with the same key, the bundle's other files as they are. Then install_apk.",
          "inputSchema": {"type": "object", "required": ["apk_path", "out_path"], "properties": {"apk_path": apk, "out_path": {"type": "string"},
             "put": {"type": "array", "items": {"type": "string"}, "description": "name=file: store this local file under that entry name"},
             "delete": {"type": "array", "items": {"type": "string"}, "description": "entry names to leave out"},
@@ -132,6 +132,16 @@ fn tools() -> Value {
             "manifest": {"type": "string", "description": "edited AndroidManifest.xml (text)"},
             "res_dir": {"type": "string", "description": "a folder from decode_resources"},
             "strings": {"type": "array", "items": {"type": "string"}, "description": "name[@config]=value string-resource edits"},
+            "key": {"type": "string", "description": "PKCS#8 .pk8 private key"}, "cert": {"type": "string", "description": "X.509 certificate"},
+            "keystore": {"type": "string", "description": "JKS or PKCS#12 keystore (.jks, .keystore, .p12, .pfx) to sign with"},
+            "keystore_pass": {"type": "string", "description": "pass:TEXT, env:VAR or file:PATH"},
+            "key_pass": {"type": "string", "description": "key password, same forms (default: keystore_pass)"},
+            "key_alias": {"type": "string", "description": "which key (default: the only one)"},
+            "no_sign": {"type": "boolean"}}}},
+        {"name": "patch_apk", "description": "Apply an XML patch bundle (docs/patch-bundles.md) to an APK and write the patched, zipaligned, signed result. The bundle names the app it is for (checked against the manifest first) and named patches of edits: <return> stubs a method to return a constant (enabled()Z to true), <replace> swaps smali text inside a method (a line or a block of lines), and <string> sets a string resource. only / skip pick patches by name. A patch that did not land is an error.",
+         "inputSchema": {"type": "object", "required": ["apk_path", "bundle_path", "out_path"], "properties": {"apk_path": apk, "bundle_path": {"type": "string", "description": "the patch bundle XML"}, "out_path": {"type": "string", "description": "a split bundle (.xapk/.apks/.apkm) needs a bundle extension: every split is kept and re-signed"},
+            "only": {"type": "array", "items": {"type": "string"}, "description": "apply only these patch names"},
+            "skip": {"type": "array", "items": {"type": "string"}, "description": "skip these patch names"},
             "key": {"type": "string", "description": "PKCS#8 .pk8 private key"}, "cert": {"type": "string", "description": "X.509 certificate"},
             "keystore": {"type": "string", "description": "JKS or PKCS#12 keystore (.jks, .keystore, .p12, .pfx) to sign with"},
             "keystore_pass": {"type": "string", "description": "pass:TEXT, env:VAR or file:PATH"},
@@ -661,6 +671,32 @@ fn call(
             }
             push_opt(&mut args, "--manifest", s(a, "manifest"));
             push_opt(&mut args, "--res", s(a, "res_dir"));
+            push_opt(&mut args, "--key", s(a, "key"));
+            push_opt(&mut args, "--cert", s(a, "cert"));
+            push_opt(&mut args, "--ks", s(a, "keystore"));
+            push_opt(&mut args, "--ks-pass", s(a, "keystore_pass"));
+            push_opt(&mut args, "--ks-key-pass", s(a, "key_pass"));
+            push_opt(&mut args, "--ks-alias", s(a, "key_alias"));
+            if b(a, "no_sign") {
+                args.push("--no-sign".into())
+            }
+            run_cli(&args)
+        }
+        "patch_apk" => {
+            args.extend([
+                "patch".into(),
+                s(a, "bundle_path").ok_or("bundle_path is required")?,
+                apk,
+                s(a, "out_path").ok_or("out_path is required")?,
+            ]);
+            for (k, f) in [("only", "--only"), ("skip", "--skip")] {
+                if let Some(Value::Array(v)) = a.get(k) {
+                    for x in v.iter().filter_map(Value::as_str) {
+                        // one argument: a patch named `-y` is a name, not a flag
+                        args.push(format!("{f}={x}"));
+                    }
+                }
+            }
             push_opt(&mut args, "--key", s(a, "key"));
             push_opt(&mut args, "--cert", s(a, "cert"));
             push_opt(&mut args, "--ks", s(a, "keystore"));

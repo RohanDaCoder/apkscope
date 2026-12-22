@@ -13,9 +13,11 @@ Recipes (Class = a.b.C, member = a.b.C#field or a.b.C#method()):
   decode a number             apkscope consts app.apk --value 405
   search one package          apkscope search app.apk code \"token\" --in com.example.net.*
   patch and rebuild           apkscope smali app.apk a.b.C > C.smali; (edit); apkscope build app.apk out.apk --smali C.smali
+  apply a patch bundle        apkscope patch bundle.xml app.apk out.apk      (docs/patch-bundles.md)
   whole app as smali          apkscope smali app.apk --out-dir decoded/; (edit); apkscope build app.apk out.apk --smali decoded/
   edit resources / manifest   apkscope res app.apk decoded/; (edit); apkscope build app.apk out.apk --res decoded/
   re-sign / zipalign only     apkscope build app.apk out.apk --ks my.jks --ks-pass pass:secret
+  rebuild a split bundle      apkscope build app.xapk out.xapk --smali C.smali   (every split kept, re-signed)
   check the signature         apkscope verify out.apk      (v1, v2, v3)
   install on a device         apkscope install out.apk
   check a patch landed        apkscope diff app.apk out.apk --strings
@@ -168,7 +170,8 @@ Examples:
   (edit decoded/res/values/strings.xml or decoded/AndroidManifest.xml)
   apkscope build app.apk out.apk --res decoded/
 Also takes a folder decoded by apktool or APKEditor: changed and new files are applied,
-nothing is removed.";
+nothing is removed. An apktool folder's apktool.yml (versionInfo / sdkInfo) keeps the
+app's versionCode, versionName and SDK levels on the rebuilt manifest.";
 
 pub const BUILD: &str = "\
 Examples:
@@ -180,6 +183,7 @@ Examples:
   apkscope build app.apk out.apk --ks release.jks --ks-pass pass:secret --ks-alias key0
   apkscope build app.apk out.apk --ks release.p12 --ks-pass env:KS_PASS
   apkscope build app.apk out.apk --key k.pk8 --cert c.crt
+  apkscope build app.xapk out.xapk                   a split bundle: every split kept, re-signed
 Without a key it signs with apkscope's own debug key. --ks-pass takes pass:TEXT, env:VAR or
 file:PATH. Keystores: JKS and PKCS#12 (.jks, .keystore, .p12, .pfx).
 No zipalign or apksigner needed: build does both. Then: apkscope verify out.apk;
@@ -190,6 +194,17 @@ Examples:
   apkscope verify out.apk     v1 (JAR), v2 and v3: verified, not present, or FAILED and why
 v1 is checked as Android 5-6 check it: every entry's digest, the manifest, the RSA signature
 (a DSA / EC v1 signature: digests only). To sign or re-sign: apkscope build app.apk out.apk.";
+
+pub const PATCH: &str = "\
+Examples:
+  apkscope patch bundle.xml app.apk out.apk                     the whole bundle
+  apkscope patch bundle.xml app.apk out.apk --only \"Debug mode\"
+  apkscope patch bundle.xml app.apk out.apk --skip \"Beta logs\" --ks my.jks --ks-pass pass:x
+  apkscope patch bundle.xml --list                              the target and the patches
+A bundle is one XML file: it names the app it is for, and the patches it
+holds (docs/patch-bundles.md). <return> stubs a method to return a constant (enabled()Z to
+true), <replace> swaps smali text inside a method, and <string> sets a string resource.
+Every patch that did not land is an error, not a silent skip.";
 
 pub const EXPORT: &str = "\
 Examples:
