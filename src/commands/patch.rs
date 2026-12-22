@@ -1,6 +1,6 @@
 //! `apkscope patch`: apply an XML patch bundle to an APK, then rebuild and sign.
 
-use apkscope_core::{apksign, arsc, dex, rebuild, res, smali};
+use apkscope_core::{arsc, dex, rebuild, res, smali};
 use std::collections::BTreeMap;
 
 use crate::cli::PatchArgs;
@@ -25,6 +25,7 @@ pub fn patch(a: &PatchArgs) -> Result<(), String> {
         // APK that only looks patched
         return Err("every patch is skipped: nothing to apply".into());
     }
+    let split_bundle = super::build::bundle_output(input, output)?;
     let t = std::time::Instant::now();
     let src = session::prepare(input)?;
     if let Some(target) = &bundle.target {
@@ -93,20 +94,26 @@ pub fn patch(a: &PatchArgs) -> Result<(), String> {
             .map_err(|e| string_refusal(e, &table, &strings, &string_by))?;
         edits.insert("resources.arsc".into(), Some(set));
     }
-    let size = export::write_apk(&src, &edits, std::path::Path::new(output), key.as_ref())?;
+    let (size, apks, checks) =
+        super::build::write(input, &src, &edits, output, key.as_ref(), split_bundle)?;
     for n in &notes {
         crate::note!("{n}");
     }
     crate::note!(
-        "wrote {output} ({} bytes, {} edits, {} of {} patch(es)) in {:.1}s",
+        "wrote {output} ({} bytes, {}{} edits, {} of {} patch(es)) in {:.1}s",
         size,
+        if split_bundle {
+            format!("{apks} APKs, ")
+        } else {
+            String::new()
+        },
         edits.len(),
         chosen_len,
         bundle.patches.len(),
         t.elapsed().as_secs_f64()
     );
     if let Some(k) = &key {
-        for l in apksign::verify(output)? {
+        for l in checks {
             crate::note!("{l}");
         }
         if let Some(c) = apkscope_core::sign::parse_cert(&k.cert) {

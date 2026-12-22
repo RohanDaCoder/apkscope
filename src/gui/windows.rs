@@ -184,12 +184,22 @@ impl App {
                 let stem = apk
                     .file_stem()
                     .map_or("app".into(), |s| s.to_string_lossy().into_owned());
+                // a split bundle is written back as one, under its own extension
+                let ext = apk
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_lowercase())
+                    .filter(|e| matches!(e.as_str(), "xapk" | "apks" | "apkm"))
+                    .unwrap_or_else(|| "apk".into());
                 let out = apk
                     .parent()
                     .filter(|d| !d.as_os_str().is_empty())
                     .map_or_else(
-                        || format!("{stem}-patched.apk"),
-                        |d| d.join(format!("{stem}-patched.apk")).display().to_string(),
+                        || format!("{stem}-patched.{ext}"),
+                        |d| {
+                            d.join(format!("{stem}-patched.{ext}"))
+                                .display()
+                                .to_string()
+                        },
                     );
                 self.patch_dlg = Some(PatchDlg {
                     picked: vec![true; bundle.patches.len()],
@@ -264,7 +274,7 @@ impl App {
                     if ui.button("Choose…").clicked()
                         && let Some(f) = rfd::FileDialog::new()
                             .set_file_name(dlg.out.clone())
-                            .add_filter("APK", &["apk"])
+                            .add_filter("APK, split bundle", &["apk", "xapk", "apks", "apkm"])
                             .save_file()
                     {
                         dlg.out = f.display().to_string();
@@ -362,13 +372,56 @@ impl App {
             let stem = std::path::Path::new(&st.path)
                 .file_stem()
                 .map_or("app".into(), |s| s.to_string_lossy().into_owned());
+            // a bundle source builds to a bundle: the file dialog offers .xapk, and the whole
+            // bundle (every split) is written instead of the base split alone
+            let bundle = {
+                let ext = std::path::Path::new(&st.path)
+                    .extension()
+                    .map_or(String::new(), |e| e.to_string_lossy().to_lowercase());
+                matches!(ext.as_str(), "apks" | "xapk" | "apkm")
+            };
+            let out_name = if bundle {
+                format!("{stem}-apkscope.xapk")
+            } else {
+                format!("{stem}-apkscope.apk")
+            };
             if let Some(out) = rfd::FileDialog::new()
-                .set_file_name(format!("{stem}-apkscope.apk"))
-                .add_filter("APK", &["apk"])
+                .set_file_name(out_name)
+                // the filter offers what the source can build: a bundle saves as one,
+                // a plain APK as an APK — not every extension apkscope can open
+                .add_filter(
+                    if bundle { "Split bundle" } else { "APK" },
+                    if bundle {
+                        &["xapk", "apks", "apkm"][..]
+                    } else {
+                        &["apk"][..]
+                    },
+                )
                 .save_file()
             {
+                let out_is_bundle = {
+                    let ext = out
+                        .extension()
+                        .map_or(String::new(), |e| e.to_string_lossy().to_lowercase());
+                    matches!(ext.as_str(), "apks" | "xapk" | "apkm")
+                };
+                if bundle && !out_is_bundle {
+                    self.toast(format!(
+                        "{} is a bundle of APKs: name the output .xapk, .apks or .apkm so its splits are kept",
+                        st.path
+                    ));
+                    return;
+                }
+                if !bundle && out_is_bundle {
+                    self.toast(format!(
+                        "{} is a plain APK: name the output .apk, not a bundle extension",
+                        st.path
+                    ));
+                    return;
+                }
                 let own = dlg.own_key.then(|| (dlg.key.clone(), dlg.cert.clone()));
                 let (tx, mut edits, file) = (self.tx.clone(), self.edits.clone(), st.file());
+                let src = st.path.clone();
                 let mut smali_srcs = self.smali_edits.clone();
                 let (res_dir, smali_dir) = (self.res_dir.clone(), self.smali_dir.clone());
                 spawn(&self.tx, "save", move || {
@@ -391,14 +444,20 @@ impl App {
                         if !smali_srcs.is_empty() {
                             smali::inject(&file, &smali_srcs, &mut edits)?;
                         }
-                        let size = crate::export::write_apk(&file, &edits, &out, Some(&key))?;
-                        let check = apksign::verify(&out.display().to_string())?;
-                        Ok(format!(
-                            "Built {} ({}). {}",
-                            out.display(),
-                            mb(size),
-                            check.join(", ")
-                        ))
+                        // by the source, like `build`: a plain APK never takes the bundle
+                        // path, whatever the output is named
+                        let (size, check) = if bundle {
+                            let (size, _apks, lines) =
+                                crate::export::write_bundle(&src, &file, &edits, &out, Some(&key))?;
+                            (size, lines.join("; "))
+                        } else {
+                            let size = crate::export::write_apk(&file, &edits, &out, Some(&key))?;
+                            (
+                                size,
+                                apksign::verify(&out.display().to_string())?.join(", "),
+                            )
+                        };
+                        Ok(format!("Built {} ({}). {}", out.display(), mb(size), check))
                     })();
                     let _ = tx.send(Msg::Saved(r));
                 });

@@ -214,6 +214,7 @@ Editing (no apktool, smali.jar, zipalign, apksigner needed):
                   [--res dir] [--string name[@config]=value]... [--smali edited.smali]...
                   [--key k.pk8 --cert c.crt | --ks x.jks --ks-pass pass:P | --no-sign]
                   assembles smali, zipaligns, signs (no edits = re-sign); a .jar is never signed
+                  (a .xapk/.apks/.apkm input builds a whole bundle: out .xapk, every split kept)
          apkscope patch <bundle.xml> <in.apk> <out.apk>  apply an XML patch bundle:
                   named patches of <return>/<replace> method edits and <string>;
                   --only name / --skip name pick the patches, --list shows them; build's signing flags
@@ -870,9 +871,9 @@ pub struct SearchArgs {
 
 #[derive(Args)]
 pub struct BuildArgs {
-    /// the APK to modify (or a bundle: its base split)
+    /// the APK to modify (or a .xapk/.apks/.apkm bundle: built whole, splits kept)
     pub input: String,
-    /// where to write the result (may be the input)
+    /// where to write the result (may be the input); a bundle in needs a bundle out (.xapk...)
     #[arg(value_name = "out.apk")]
     pub output: String,
     /// add or replace an entry with a file (repeatable)
@@ -934,7 +935,7 @@ pub struct VerifyArgs {
 pub struct PatchArgs {
     /// the patch bundle (XML) to apply (the format: docs/patch-bundles.md)
     pub bundle: String,
-    /// the APK to patch (or a bundle: its base split)
+    /// the APK to patch (or a split bundle: its base split is patched, every split kept)
     pub input: Option<String>,
     /// where to write the result
     #[arg(value_name = "out.apk")]

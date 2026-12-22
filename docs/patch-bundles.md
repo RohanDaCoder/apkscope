@@ -7,7 +7,7 @@ smali.jar or apksigner needed.
 ```
 apkscope patch tweaks.xml app.apk out.apk
 apkscope patch tweaks.xml app.apk out.apk --only "Debug mode" --ks my.jks --ks-pass pass:x
-apkscope patch tweaks.xml app.xapk out.apk
+apkscope patch tweaks.xml app.xapk out.xapk
 apkscope patch tweaks.xml --list
 ```
 
@@ -28,9 +28,9 @@ which versions it is known to fit, so it does not quietly run on anything else. 
 else is needed: not a signing key (apkscope's debug key signs by default), not the smali,
 not a build of this source tree.
 
-The output of a container is the patched base split alone: it installs on its own, but what
-the other splits carried — other ABIs' native libraries, extra densities — is not in it. For
-an app whose base split needs a config split, hand over the one-file APK instead.
+A split bundle comes back as a split bundle: the base split is patched, every other split is
+kept and re-signed with the same key. Name the output `.xapk`, `.apks` or `.apkm`; an `.apk`
+name is refused, because it would drop the splits.
 
 ## The format
 
@@ -112,8 +112,7 @@ The whole bundle is applied before anything is written: a class that is not ther
 - `<target>` `versionName` is an exact match on the manifest; `minVersionCode` /
   `maxVersionCode` bound the range of builds a bundle is known to fit, not one exact build.
   How bundles drift across many versions of one app is not checked.
-- Installing a patched split bundle (`.xapk` / `.apkm`) on a real device is not checked; the
-  output is the patched base split alone.
+- Installing a patched split bundle (`.xapk` / `.apkm`) on a real device is not checked.
 - The viewer applies a bundle but shows no dry-run "what would change" report yet — Apply
   prints the same report the CLI does.
 

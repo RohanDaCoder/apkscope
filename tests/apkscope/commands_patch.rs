@@ -443,3 +443,54 @@ fn a_missing_string_names_its_patch() {
     assert!(!std::path::Path::new(&out).exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A split bundle comes back whole, like `build`'s: the base is patched, the other split and
+/// the bundle's own files stay, and an `.apk` output, which would drop them, is refused.
+#[test]
+fn a_split_bundle_keeps_its_splits() {
+    use std::io::{Read, Write};
+    let dir = std::env::temp_dir().join(format!("apkscope-patch-xapk-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    fixture(&dir);
+    let base = std::fs::read(dir.join("app.apk")).unwrap();
+    let xapk = dir.join("app.xapk");
+    let mut z = zip::ZipWriter::new(std::fs::File::create(&xapk).unwrap());
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, data) in [
+        ("base.apk", &base[..]),
+        ("config.xx.apk", &base[..]),
+        ("manifest.json", b"{}"),
+    ] {
+        z.start_file(name, stored).unwrap();
+        z.write_all(data).unwrap();
+    }
+    z.finish().unwrap();
+    let xml = dir.join("b.xml");
+    std::fs::write(
+        &xml,
+        br#"<bundle><patch name="A"><string name="app_name">Beta</string></patch></bundle>"#,
+    )
+    .unwrap();
+    let (xml, xapk) = (xml.to_str().unwrap(), xapk.to_str().unwrap());
+
+    let apk = dir.join("out.apk");
+    let err = patch(&args(xml, xapk, apk.to_str().unwrap())).unwrap_err();
+    assert!(err.contains("is a bundle of APKs"), "{err}");
+    assert!(!apk.exists());
+
+    let out = dir.join("out.xapk");
+    patch(&args(xml, xapk, out.to_str().unwrap())).unwrap();
+    let mut z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+    let mut read = |name: &str| {
+        let mut v = Vec::new();
+        z.by_name(name).unwrap().read_to_end(&mut v).unwrap();
+        v
+    };
+    assert_ne!(read("base.apk"), base);
+    // the fixture's args do not sign, so the other split is byte-identical
+    assert_eq!(read("config.xx.apk"), base);
+    assert_eq!(read("manifest.json"), b"{}");
+    drop(z);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
