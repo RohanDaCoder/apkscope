@@ -3,7 +3,6 @@
 
 use crate::column::{ColKind, Column};
 use crate::measure::{CaseBench, Cell};
-use crate::util::machine_line;
 
 use super::{Bench, fmt_rss, fmt_time_noise, verdict};
 
@@ -54,7 +53,7 @@ pub(super) fn emit(bench: &Bench) -> Result<(), String> {
         );
     }
     // the machine the numbers came from, so pasted tables stay comparable
-    println!("Measured on: {}", machine_line());
+    println!("Measured on: {}", bench.hardware.line());
     if bench.opts.hash {
         println!();
         let n_refs = bench.columns.iter().filter(|c| c.is_apkscope()).count();

@@ -377,9 +377,12 @@ so a difference that is only noise does not pass for a real one (#91). `--pr <N>
 request against its base, `--bin <path>` measures given binaries as-is, `--class` names the
 class the one-class rows use, `--hash` also fails (exit 3) when two builds' outputs differ,
 `--selftest` asserts the noise math with no APK, and `--format json` / `svg` print or draw the
-same numbers. The harness is the `benches/` target and needs only the Rust toolchain; the checks
-it does not cover — cross-tool per-query (`asc.ps1`), per-call MCP (`mcp.py`), decompiler
-quality (`regress.py`), the javac check (`compilecheck.py`) — stay in `bench/`.
+same numbers. Every report names the machine it ran on — CPU model, cores/threads, RAM and OS,
+one footer line in the table and a `hardware` object in the JSON — so a table pasted into a PR
+says what it was measured on. The harness is the `benches/` target and needs only the Rust
+toolchain; the checks it does not cover — cross-tool per-query (`asc.ps1`), per-call MCP
+(`mcp.py`), decompiler quality (`regress.py`), the javac check (`compilecheck.py`) — stay in
+`bench/`.
 
 ## How it's measured
 
